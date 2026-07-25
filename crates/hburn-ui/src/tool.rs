@@ -184,6 +184,14 @@ impl Handle {
 /// Handle hit radius, in screen pixels.
 const HANDLE_RADIUS_PX: f64 = 6.0;
 
+/// How close to a shape's outline a click counts as hitting it, in screen
+/// pixels.
+///
+/// Deliberately more generous than the handle radius. A cut path is drawn one
+/// pixel wide, and asking someone to land on that exactly is unreasonable —
+/// especially while starting a drag, when the pointer is already in motion.
+const PICK_TOLERANCE_PX: f64 = 8.0;
+
 /// How far above the selection the rotate handle floats, in screen pixels.
 pub const ROTATE_OFFSET_PX: f64 = 24.0;
 
@@ -443,7 +451,7 @@ impl Tool for SelectTool {
             return vec![ToolAction::BeginGesture];
         }
 
-        let tolerance = ctx.world_distance(HANDLE_RADIUS_PX);
+        let tolerance = ctx.world_distance(PICK_TOLERANCE_PX);
         let hit = ctx.doc.hit_test(ctx.world, tolerance);
 
         // Pressing an already-selected shape starts a move of the whole
@@ -913,6 +921,28 @@ mod tests {
 
         h.key(ToolKey::Nudge(0, 1), SHIFT);
         assert!((h.bounds_of(a).y0 - 10.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn one_gesture_both_selects_and_moves() {
+        // Press on an unselected shape and drag: it should select on the press
+        // and move in the same motion. Needing a separate click first would
+        // make every move a two-step operation.
+        let (doc, a, _) = doc_with_two();
+        let mut h = Harness::new(doc);
+        assert!(h.selection.is_empty());
+
+        h.run(Point::new(10.0, 20.0), PLAIN, Phase::Down);
+        assert_eq!(h.selection.ids(), &[a], "press should select");
+
+        h.run(Point::new(35.0, 20.0), PLAIN, Phase::Move);
+        h.run(Point::new(35.0, 20.0), PLAIN, Phase::Up);
+
+        assert!(
+            (h.bounds_of(a).x0 - 25.0).abs() < 1e-6,
+            "same gesture should have moved it: {:?}",
+            h.bounds_of(a)
+        );
     }
 
     #[test]

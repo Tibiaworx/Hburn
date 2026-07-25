@@ -205,6 +205,16 @@ impl Viewport {
             .or_else(|| response.hover_pos())
             .map_or_else(|| Point::new(0.0, 0.0), to_world);
 
+        // Where the button actually went down, which is *not* where the pointer
+        // is when egui reports a drag: egui only calls it a drag once the
+        // pointer has moved past its own threshold, by which point it has left
+        // whatever thin outline the user was aiming at. Hit-testing at the
+        // current position instead means you can never grab a line and drag it
+        // in one motion — it would rubber-band past it every time.
+        let press = ui
+            .input(|i| i.pointer.press_origin())
+            .map_or(world, to_world);
+
         let mut ctx = ToolContext {
             doc: state.doc,
             selection: state.selection,
@@ -218,20 +228,23 @@ impl Viewport {
         // A click and a drag are separate egui events; the tool needs a
         // down/up pair either way.
         if response.drag_started_by(egui::PointerButton::Primary) {
-            log::debug!("tool: drag start at {world:?}");
+            log::debug!("tool: drag from {press:?} (pointer now {world:?})");
+            ctx.world = press;
             actions.extend(state.tool.on_pointer_down(&mut ctx));
+            ctx.world = world;
         }
         if response.dragged_by(egui::PointerButton::Primary) {
             actions.extend(state.tool.on_pointer_move(&mut ctx));
         }
         if response.drag_stopped_by(egui::PointerButton::Primary) {
-            log::debug!("tool: drag stop at {world:?}");
             actions.extend(state.tool.on_pointer_up(&mut ctx));
-            log::debug!("tool: selection now {}", ctx.selection.len());
+            log::debug!("tool: drag ended, {} selected", ctx.selection.len());
         }
         if response.clicked() {
+            ctx.world = press;
             actions.extend(state.tool.on_pointer_down(&mut ctx));
             actions.extend(state.tool.on_pointer_up(&mut ctx));
+            ctx.world = world;
         }
 
         // Keys only apply when the canvas has focus, so Delete in a text field
