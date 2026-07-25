@@ -12,3 +12,6 @@ hburn-toolpath.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 log.workspace = true
+
+[dev-dependencies]
+hburn-doc.workspace = true

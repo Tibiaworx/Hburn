@@ -1,16 +1,41 @@
 //! Document model for Hburn.
 //!
-//! Planned for milestone M1. Will own:
+//! Owns what the user is designing: shapes, the layers that decide how each is
+//! burned, and the project file format.
 //!
-//! - `Document` — shapes in a `SlotMap` keyed by generational `ShapeId`, plus
-//!   30 cut layers (00-29) and two tool layers (T1/T2, previewed but never cut)
-//! - `Shape` — transform, geometry, layer assignment, lock/visibility
-//! - `Geometry` — path, image, text or group. Text and images stay live and
-//!   re-editable; they lower to paths and scanlines only at toolpath time
-//! - `CutSettings` — speed, min/max power, passes, interval, overscan,
-//!   bidirectional, cross-hatch, kerf, tabs, z-step, air assist, priority
-//! - Undo/redo via an `Edit` command trait with drag coalescing
-//! - `.hburn` project serialization, versioned from the first commit
+//! # Current scope
 //!
-//! Generational keys rather than `usize` indices are load-bearing: undo/redo
-//! resurrects deleted shapes, and plain indices would silently alias.
+//! This is the subset needed for the vertical slice to first cut — enough to
+//! hold imported paths and assign cut settings. Still to come:
+//!
+//! - Undo/redo via an `Edit` command trait with drag coalescing (M1)
+//! - Groups, live text and live images (M1/M2)
+//! - A zip container replacing plain JSON, once images need embedding (M2)
+//!
+//! # Why generational IDs
+//!
+//! Shapes are keyed by [`ShapeId`] from a `SlotMap`, never by index. Undo/redo
+//! resurrects deleted shapes, and a bare `usize` would silently alias a
+//! resurrected slot to an unrelated object.
+
+pub mod document;
+pub mod layer;
+
+pub use document::{Document, DocumentMeta, Geometry, SCHEMA_VERSION, Shape, ShapeId};
+pub use layer::{
+    CUT_LAYER_COUNT, CutSettings, Layer, LayerMode, TOOL_LAYER_COUNT, TOTAL_LAYERS,
+    default_layer_color, default_layers,
+};
+
+/// Errors from document operations.
+#[derive(Debug, thiserror::Error)]
+pub enum DocError {
+    #[error("could not serialize document: {0}")]
+    Serialize(serde_json::Error),
+    #[error("could not parse document: {0}")]
+    Deserialize(serde_json::Error),
+    #[error(
+        "project was written by a newer version of Hburn (schema {found}, this build supports {supported})"
+    )]
+    UnsupportedVersion { found: u32, supported: u32 },
+}

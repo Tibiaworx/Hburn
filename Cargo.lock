@@ -1165,6 +1165,7 @@ dependencies = [
 name = "hburn-post"
 version = "0.1.0"
 dependencies = [
+ "hburn-doc",
  "hburn-geom",
  "hburn-toolpath",
  "log",

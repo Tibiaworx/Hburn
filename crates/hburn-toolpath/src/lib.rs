@@ -16,3 +16,9 @@
 //! upstream is geometry, everything downstream is dialect-dependent. The
 //! preview renderer consumes the same IR, so what the user sees is exactly
 //! what will run.
+
+pub mod generate;
+pub mod ir;
+
+pub use generate::{GenerateOptions, ToolpathError, generate};
+pub use ir::{LaserMode, Op, Toolpath};
