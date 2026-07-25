@@ -309,14 +309,24 @@ impl HburnApp {
         if !self.project.needs_confirmation() {
             return true;
         }
+        // Every button spelled out, because the labels cannot be. rfd only
+        // supports custom button text behind a non-default feature, so the
+        // choices arrive as Yes/No/Cancel — and "Yes" to "this will discard
+        // your changes" reads as "yes, go ahead and discard" when it actually
+        // means "save first". Choosing it then opened a Save As dialog filtered
+        // to .hburn, which looked like Import refusing to show anything else.
         match rfd::MessageDialog::new()
             .set_level(rfd::MessageLevel::Warning)
-            .set_title("Unsaved changes")
+            .set_title("Save before continuing?")
             .set_description(format!(
-                "{what} will discard unsaved changes to {}.",
+                "{} has unsaved changes.\n\n\
+                 Yes — save it first, then continue.\n\
+                 No — discard the changes and continue.\n\
+                 Cancel — go back, changing nothing.\n\n\
+                 ({what})",
                 self.project
                     .path()
-                    .map_or_else(|| "this document".to_string(), |p| p.display().to_string())
+                    .map_or_else(|| "This document".to_string(), |p| p.display().to_string())
             ))
             .set_buttons(rfd::MessageButtons::YesNoCancel)
             .show()
@@ -485,6 +495,10 @@ impl HburnApp {
                 "Images",
                 &["png", "jpg", "jpeg", "bmp", "gif", "webp", "tif", "tiff"],
             )
+            // An escape hatch. The importer dispatches on extension and will
+            // say so if it cannot read the file, which is a better failure than
+            // a dialog that will not show the file at all.
+            .add_filter("All files", &["*"])
             .pick_file()
         else {
             return;

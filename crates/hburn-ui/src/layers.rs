@@ -63,7 +63,10 @@ impl LayersPanel {
         };
 
         if used.is_empty() {
-            ui.weak("No geometry. Use File > Import SVG to load artwork.");
+            ui.weak(
+                "No geometry. Use File > Import artwork, drop a file on the window, \
+                 or draw something with the tools on the left.",
+            );
             return false;
         }
 
