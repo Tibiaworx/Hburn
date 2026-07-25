@@ -14,7 +14,10 @@ pub mod console;
 pub mod device_worker;
 pub mod job;
 pub mod layers;
+pub mod tool;
 pub mod viewport;
+
+pub use tool::{Handle, Modifiers, SelectTool, Tool, ToolAction, ToolContext, ToolKey};
 
 /// Multisampling level for the window.
 ///

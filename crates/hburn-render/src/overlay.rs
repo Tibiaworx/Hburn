@@ -2,7 +2,7 @@
 
 use crate::LineBatch;
 use hburn_doc::Document;
-use hburn_geom::{MACHINE_TOLERANCE_MM, Point, flatten_bezpath, render_tolerance};
+use hburn_geom::{MACHINE_TOLERANCE_MM, Point, Rect, flatten_bezpath, render_tolerance};
 use hburn_toolpath::{Op, Toolpath};
 
 /// Colour for travel moves: thin, red, unmistakably not a cut.
@@ -94,6 +94,52 @@ pub fn build_toolpath(
     (limit > 0).then_some(head)
 }
 
+/// Colour for the selection box and its handles.
+pub const SELECTION_COLOR: [f32; 4] = [0.20, 0.60, 1.00, 0.95];
+
+/// Colour for the rubber-band rectangle.
+pub const BAND_COLOR: [f32; 4] = [0.20, 0.60, 1.00, 0.55];
+
+/// Half-width of a transform handle, in screen pixels.
+const HANDLE_HALF_PX: f64 = 4.0;
+
+/// Draw the selection box, its eight scale handles and the rotate handle.
+///
+/// Handles are sized in *screen* pixels rather than millimetres, so they stay
+/// grabbable at any zoom instead of vanishing when you zoom out or swallowing
+/// the shape when you zoom in.
+pub fn build_selection(
+    batch: &mut LineBatch,
+    bounds: Rect,
+    px_per_mm: f64,
+    rotate_offset_px: f64,
+    handle_positions: &[Point],
+) {
+    if px_per_mm <= 0.0 {
+        return;
+    }
+    batch.rect(bounds, SELECTION_COLOR);
+
+    // A stem joining the rotate handle to the box, so it reads as attached
+    // rather than as a stray dot floating above the selection.
+    let offset = rotate_offset_px / px_per_mm;
+    let top = Point::new(bounds.center().x, bounds.y1);
+    batch.line(top, Point::new(top.x, top.y + offset), SELECTION_COLOR);
+
+    let half = HANDLE_HALF_PX / px_per_mm;
+    for p in handle_positions {
+        batch.rect(
+            Rect::new(p.x - half, p.y - half, p.x + half, p.y + half),
+            SELECTION_COLOR,
+        );
+    }
+}
+
+/// Draw the rubber-band selection rectangle.
+pub fn build_band(batch: &mut LineBatch, rect: Rect) {
+    batch.rect(rect, BAND_COLOR);
+}
+
 /// Append a crosshair marking the simulated head position.
 pub fn build_head_marker(batch: &mut LineBatch, at: Point, px_per_mm: f64) {
     // Sized in screen pixels so it stays visible at any zoom.
@@ -120,7 +166,7 @@ pub fn build_job_bounds(batch: &mut LineBatch, toolpath: &Toolpath, color: [f32;
 mod tests {
     use super::*;
     use hburn_doc::Shape;
-    use hburn_geom::{Rect, Shape as _};
+    use hburn_geom::Shape as _;
     use hburn_toolpath::{GenerateOptions, generate};
 
     fn doc_with_square() -> Document {

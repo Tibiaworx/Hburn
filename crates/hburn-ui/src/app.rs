@@ -5,10 +5,11 @@ use crate::console::Console;
 use crate::device_worker::{DeviceEvent, DeviceHandle};
 use crate::job::JobPanel;
 use crate::layers::LayersPanel;
+use crate::tool::{SelectTool, ToolAction};
 use crate::viewport::Viewport;
 use egui_dock::{DockArea, DockState, NodeIndex};
 use hburn_device::MachineStatus;
-use hburn_doc::{Document, History, TransformShapes};
+use hburn_doc::{Document, History, Selection, TransformShapes};
 use hburn_geom::{Unit, Vec2};
 use hburn_import::SvgOptions;
 use hburn_render::SceneRenderer;
@@ -48,6 +49,8 @@ pub struct HburnApp {
     dock: DockState<Tab>,
     doc: Document,
     history: History,
+    selection: Selection,
+    tool: SelectTool,
     viewport: Viewport,
     layers: LayersPanel,
     job: JobPanel,
@@ -100,6 +103,8 @@ impl HburnApp {
             dock,
             doc: Document::new(),
             history: History::new(),
+            selection: Selection::new(),
+            tool: SelectTool::new(),
             viewport: Viewport::default(),
             layers: LayersPanel::default(),
             job: JobPanel::default(),
@@ -220,6 +225,42 @@ impl HburnApp {
 
     fn redo(&mut self) {
         if self.history.redo(&mut self.doc) {
+            self.after_edit();
+        }
+    }
+
+    /// Route what the tool asked for through the history stack.
+    ///
+    /// Applied here rather than inside the dock pass, where the document is
+    /// already mutably borrowed by the panel viewer.
+    fn apply_tool_actions(&mut self, ctx: &egui::Context, actions: Vec<ToolAction>) {
+        let mut changed = false;
+        // Selection changes and drag-end are invisible to egui's reactive
+        // scheduler: it only knows the pointer moved, and by the time the tool
+        // has decided what that meant the frame is already drawn. Without an
+        // explicit repaint the new selection is not painted until the user
+        // happens to move the mouse again.
+        let repaint = !actions.is_empty();
+
+        for action in actions {
+            match action {
+                ToolAction::Edit(edit) => {
+                    self.history.push(&mut self.doc, edit);
+                    changed = true;
+                }
+                ToolAction::BeginGesture => self.history.begin_gesture(),
+                ToolAction::EndGesture => self.history.end_gesture(),
+                ToolAction::Repaint => {}
+            }
+        }
+
+        if repaint {
+            ctx.request_repaint();
+        }
+        if changed {
+            // Deleting shapes and undoing that mints new ids, so a stale
+            // selection would keep pointing at handles that no longer resolve.
+            self.selection.retain_live(&self.doc);
             self.after_edit();
         }
     }
@@ -413,8 +454,11 @@ impl eframe::App for HburnApp {
             hburn_geom::Rect::new(0.0, 0.0, self.doc.meta.bed_width, self.doc.meta.bed_height);
 
         let style = egui_dock::Style::from_egui(ui.style().as_ref());
+        let mut actions = Vec::new();
         let mut viewer = Viewer {
             doc: &mut self.doc,
+            selection: &mut self.selection,
+            tool: &mut self.tool,
             viewport: &mut self.viewport,
             layers: &mut self.layers,
             job: &mut self.job,
@@ -422,6 +466,7 @@ impl eframe::App for HburnApp {
             device: &self.device,
             status: self.status.as_ref(),
             needs_fit: &mut self.needs_fit,
+            actions: &mut actions,
         };
 
         DockArea::new(&mut self.dock)
@@ -432,12 +477,17 @@ impl eframe::App for HburnApp {
             .show_leaf_close_all_buttons(false)
             .show_leaf_collapse_buttons(false)
             .show_inside(ui, &mut viewer);
+
+        let ctx = ui.ctx().clone();
+        self.apply_tool_actions(&ctx, actions);
     }
 }
 
 /// Borrows the app's state for the duration of one `DockArea` pass.
 struct Viewer<'a> {
     doc: &'a mut Document,
+    selection: &'a mut Selection,
+    tool: &'a mut SelectTool,
     viewport: &'a mut Viewport,
     layers: &'a mut LayersPanel,
     job: &'a mut JobPanel,
@@ -445,6 +495,11 @@ struct Viewer<'a> {
     device: &'a DeviceHandle,
     status: Option<&'a MachineStatus>,
     needs_fit: &'a mut bool,
+    /// Tool output, drained by the app after the dock pass.
+    ///
+    /// The tool cannot touch history directly from in here: `Viewer` borrows
+    /// the document mutably, and applying an edit needs both at once.
+    actions: &'a mut Vec<ToolAction>,
 }
 
 impl egui_dock::TabViewer for Viewer<'_> {
@@ -477,13 +532,15 @@ impl egui_dock::TabViewer for Viewer<'_> {
                 } else {
                     None
                 };
-                self.viewport.ui(
-                    ui,
-                    self.doc,
-                    preview,
-                    self.job.preview_limit(),
-                    self.job.show_travels,
-                );
+                let mut state = crate::viewport::CanvasState {
+                    doc: self.doc,
+                    selection: self.selection,
+                    tool: self.tool,
+                    toolpath: preview,
+                    preview_limit: self.job.preview_limit(),
+                    show_travels: self.job.show_travels,
+                };
+                self.actions.extend(self.viewport.ui(ui, &mut state));
             }
 
             Tab::Layers => {

@@ -1,0 +1,1016 @@
+//! Interactive canvas tools.
+//!
+//! egui is immediate mode: it retains no widget state between frames, so every
+//! multi-frame interaction has to be an explicit state machine that the tool
+//! owns. Doing that ad-hoc per tool is how a canvas becomes unmaintainable, so
+//! all of them go through [`Tool`] and report what they did as
+//! [`ToolAction`]s — never by mutating the document directly, which would
+//! bypass undo.
+
+use hburn_doc::{DeleteShapes, Document, Edit, SelectMode, Selection, ShapeId, TransformShapes};
+use hburn_geom::{Affine, Point, Rect};
+
+/// Modifier keys, as the tools care about them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Modifiers {
+    /// Extend the selection, and constrain drags.
+    pub shift: bool,
+    /// Toggle selection membership.
+    pub ctrl: bool,
+    /// Scale about the centre rather than the opposite corner.
+    pub alt: bool,
+}
+
+impl Modifiers {
+    /// How a click with these modifiers should affect the selection.
+    #[must_use]
+    pub fn select_mode(self) -> SelectMode {
+        if self.shift {
+            SelectMode::Add
+        } else if self.ctrl {
+            SelectMode::Toggle
+        } else {
+            SelectMode::Replace
+        }
+    }
+}
+
+/// What a tool wants done as a result of an event.
+///
+/// Returned rather than performed, so that every document change goes through
+/// the history stack and nothing can quietly escape undo.
+#[derive(Debug)]
+pub enum ToolAction {
+    /// Apply and record this edit.
+    Edit(Box<dyn Edit>),
+    /// Start merging subsequent edits into a single undo entry.
+    BeginGesture,
+    /// Stop merging.
+    EndGesture,
+    /// Redraw is needed even though nothing changed in the document.
+    Repaint,
+}
+
+/// Everything a tool needs to interpret an event.
+pub struct ToolContext<'a> {
+    pub doc: &'a Document,
+    pub selection: &'a mut Selection,
+    /// Pointer position in world millimetres.
+    pub world: Point,
+    pub modifiers: Modifiers,
+    /// Current zoom, for converting screen-space tolerances to world units.
+    pub px_per_mm: f64,
+}
+
+impl ToolContext<'_> {
+    /// Convert a screen-pixel distance to world millimetres.
+    fn world_distance(&self, pixels: f64) -> f64 {
+        if self.px_per_mm > 0.0 {
+            pixels / self.px_per_mm
+        } else {
+            pixels
+        }
+    }
+}
+
+/// An interactive canvas tool.
+pub trait Tool {
+    fn name(&self) -> &'static str;
+
+    fn on_pointer_down(&mut self, ctx: &mut ToolContext<'_>) -> Vec<ToolAction>;
+    fn on_pointer_move(&mut self, ctx: &mut ToolContext<'_>) -> Vec<ToolAction>;
+    fn on_pointer_up(&mut self, ctx: &mut ToolContext<'_>) -> Vec<ToolAction>;
+
+    /// Escape, Delete and friends.
+    fn on_key(&mut self, key: ToolKey, ctx: &mut ToolContext<'_>) -> Vec<ToolAction>;
+
+    /// Rubber-band rectangle to draw, if one is in progress.
+    fn band(&self) -> Option<Rect> {
+        None
+    }
+
+    /// Whether a drag is in progress, so the viewport can suppress panning.
+    fn is_dragging(&self) -> bool {
+        false
+    }
+}
+
+/// Keys the tools respond to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolKey {
+    Escape,
+    Delete,
+    /// Arrow-key nudge, in world millimetres.
+    Nudge(i8, i8),
+}
+
+/// The eight scale handles, plus rotate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Handle {
+    NorthWest,
+    North,
+    NorthEast,
+    East,
+    SouthEast,
+    South,
+    SouthWest,
+    West,
+    Rotate,
+}
+
+impl Handle {
+    /// Every handle, in the order the overlay draws them.
+    pub const ALL: [Self; 9] = [
+        Self::NorthWest,
+        Self::North,
+        Self::NorthEast,
+        Self::East,
+        Self::SouthEast,
+        Self::South,
+        Self::SouthWest,
+        Self::West,
+        Self::Rotate,
+    ];
+
+    /// Where this handle sits for the given selection bounds.
+    ///
+    /// The rotate handle floats above the box by a fixed *screen* distance, so
+    /// it stays reachable at any zoom instead of disappearing into the shape.
+    #[must_use]
+    pub fn position(self, bounds: Rect, rotate_offset: f64) -> Point {
+        let (cx, cy) = (bounds.center().x, bounds.center().y);
+        match self {
+            Self::NorthWest => Point::new(bounds.x0, bounds.y1),
+            Self::North => Point::new(cx, bounds.y1),
+            Self::NorthEast => Point::new(bounds.x1, bounds.y1),
+            Self::East => Point::new(bounds.x1, cy),
+            Self::SouthEast => Point::new(bounds.x1, bounds.y0),
+            Self::South => Point::new(cx, bounds.y0),
+            Self::SouthWest => Point::new(bounds.x0, bounds.y0),
+            Self::West => Point::new(bounds.x0, cy),
+            Self::Rotate => Point::new(cx, bounds.y1 + rotate_offset),
+        }
+    }
+
+    /// The point that stays fixed while dragging this handle.
+    #[must_use]
+    fn anchor(self, bounds: Rect) -> Point {
+        let (cx, cy) = (bounds.center().x, bounds.center().y);
+        match self {
+            Self::NorthWest => Point::new(bounds.x1, bounds.y0),
+            Self::North => Point::new(cx, bounds.y0),
+            Self::NorthEast => Point::new(bounds.x0, bounds.y0),
+            Self::East => Point::new(bounds.x0, cy),
+            Self::SouthEast => Point::new(bounds.x0, bounds.y1),
+            Self::South => Point::new(cx, bounds.y1),
+            Self::SouthWest => Point::new(bounds.x1, bounds.y1),
+            Self::West => Point::new(bounds.x1, cy),
+            Self::Rotate => Point::new(cx, cy),
+        }
+    }
+
+    /// Which axes this handle scales.
+    #[must_use]
+    fn axes(self) -> (bool, bool) {
+        match self {
+            Self::North | Self::South => (false, true),
+            Self::East | Self::West => (true, false),
+            Self::Rotate => (false, false),
+            _ => (true, true),
+        }
+    }
+}
+
+/// Handle hit radius, in screen pixels.
+const HANDLE_RADIUS_PX: f64 = 6.0;
+
+/// How far above the selection the rotate handle floats, in screen pixels.
+pub const ROTATE_OFFSET_PX: f64 = 24.0;
+
+/// Movement needed before a press becomes a drag, in screen pixels.
+///
+/// Without this every click jitters the selection by a pixel, because no hand
+/// presses and releases a mouse button at exactly the same coordinate.
+const DRAG_THRESHOLD_PX: f64 = 3.0;
+
+/// Smallest scale factor a drag may produce.
+///
+/// A zero scale collapses the shape *and* produces a non-invertible transform,
+/// which `TransformShapes::revert` could not undo. Negative factors are fine —
+/// that is mirroring — so only the magnitude is clamped.
+const MIN_SCALE: f64 = 0.01;
+
+/// Rotation snap when shift is held, in degrees.
+const ROTATE_SNAP_DEGREES: f64 = 15.0;
+
+/// What the tool is currently doing.
+#[derive(Debug, Clone)]
+enum DragState {
+    Idle,
+    /// Pressed, not yet moved far enough to count as a drag.
+    Pending {
+        origin: Point,
+        /// The shape under the press, if any.
+        hit: Option<ShapeId>,
+    },
+    /// Rubber-band selection.
+    Band {
+        origin: Point,
+        current: Point,
+    },
+    /// Moving the selection.
+    Moving {
+        origin: Point,
+        /// Transform applied so far, so each frame can emit only the delta.
+        applied: Affine,
+    },
+    /// Scaling from a handle.
+    Scaling {
+        handle: Handle,
+        start_bounds: Rect,
+        applied: Affine,
+    },
+    /// Rotating about the selection centre.
+    Rotating {
+        center: Point,
+        start_angle: f64,
+        applied: Affine,
+    },
+}
+
+/// Select, move, scale and rotate.
+pub struct SelectTool {
+    state: DragState,
+}
+
+impl Default for SelectTool {
+    fn default() -> Self {
+        Self {
+            state: DragState::Idle,
+        }
+    }
+}
+
+impl SelectTool {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Handle under the pointer, if the selection has one there.
+    #[must_use]
+    pub fn handle_at(
+        selection_bounds: Option<Rect>,
+        world: Point,
+        px_per_mm: f64,
+    ) -> Option<Handle> {
+        let bounds = selection_bounds?;
+        if px_per_mm <= 0.0 {
+            return None;
+        }
+        let radius = HANDLE_RADIUS_PX / px_per_mm;
+        let offset = ROTATE_OFFSET_PX / px_per_mm;
+
+        Handle::ALL.into_iter().find(|h| {
+            let p = h.position(bounds, offset);
+            (p - world).hypot() <= radius
+        })
+    }
+
+    /// Transform for the current scaling drag.
+    fn scale_transform(handle: Handle, start: Rect, world: Point, modifiers: Modifiers) -> Affine {
+        // Alt scales about the centre; otherwise the opposite corner stays put,
+        // which is what makes dragging a corner feel like resizing rather than
+        // like moving.
+        let anchor = if modifiers.alt {
+            start.center()
+        } else {
+            handle.anchor(start)
+        };
+        let origin = handle.position(start, 0.0);
+
+        let (scale_x, scale_y) = handle.axes();
+        let mut sx = if scale_x {
+            safe_ratio(world.x - anchor.x, origin.x - anchor.x)
+        } else {
+            1.0
+        };
+        let mut sy = if scale_y {
+            safe_ratio(world.y - anchor.y, origin.y - anchor.y)
+        } else {
+            1.0
+        };
+
+        // Shift keeps the aspect ratio, on the axis that moved most.
+        if modifiers.shift && scale_x && scale_y {
+            let uniform = if sx.abs() > sy.abs() { sx } else { sy };
+            sx = uniform.copysign(sx);
+            sy = uniform.copysign(sy);
+        }
+
+        Affine::translate((anchor.x, anchor.y))
+            * Affine::scale_non_uniform(sx, sy)
+            * Affine::translate((-anchor.x, -anchor.y))
+    }
+
+    /// Emit the incremental edit that moves from `applied` to `desired`.
+    ///
+    /// Each frame reports only the delta, so the coalesced undo entry ends up
+    /// holding the whole gesture exactly once rather than compounding it.
+    fn step(ids: Vec<ShapeId>, applied: &mut Affine, desired: Affine) -> Option<Box<dyn Edit>> {
+        let increment = desired * applied.inverse();
+        *applied = desired;
+
+        // Skip no-op frames so a stationary pointer does not fill the stack.
+        let c = increment.as_coeffs();
+        let identity = (c[0] - 1.0).abs() < 1e-12
+            && c[1].abs() < 1e-12
+            && c[2].abs() < 1e-12
+            && (c[3] - 1.0).abs() < 1e-12
+            && c[4].abs() < 1e-12
+            && c[5].abs() < 1e-12;
+        if identity {
+            return None;
+        }
+
+        Some(Box::new(TransformShapes::new(ids, increment)))
+    }
+}
+
+/// `numerator / denominator`, clamped away from zero and never NaN.
+fn safe_ratio(numerator: f64, denominator: f64) -> f64 {
+    if denominator.abs() < 1e-9 {
+        return 1.0;
+    }
+    let ratio = numerator / denominator;
+    if !ratio.is_finite() {
+        return 1.0;
+    }
+    if ratio.abs() < MIN_SCALE {
+        MIN_SCALE.copysign(if ratio == 0.0 { 1.0 } else { ratio })
+    } else {
+        ratio
+    }
+}
+
+impl SelectTool {
+    /// Advance whichever drag is in progress. No-op when idle or pending.
+    fn continue_drag(&mut self, ctx: &mut ToolContext<'_>) -> Vec<ToolAction> {
+        match &mut self.state {
+            DragState::Idle | DragState::Pending { .. } => Vec::new(),
+
+            DragState::Band { current, .. } => {
+                *current = ctx.world;
+                vec![ToolAction::Repaint]
+            }
+
+            DragState::Moving { origin, applied } => {
+                let mut delta = ctx.world - *origin;
+                // Shift constrains to the dominant axis.
+                if ctx.modifiers.shift {
+                    if delta.x.abs() > delta.y.abs() {
+                        delta.y = 0.0;
+                    } else {
+                        delta.x = 0.0;
+                    }
+                }
+                let desired = Affine::translate((delta.x, delta.y));
+                Self::step(ctx.selection.ids().to_vec(), applied, desired)
+                    .map(|e| vec![ToolAction::Edit(e)])
+                    .unwrap_or_default()
+            }
+
+            DragState::Scaling {
+                handle,
+                start_bounds,
+                applied,
+            } => {
+                let desired =
+                    Self::scale_transform(*handle, *start_bounds, ctx.world, ctx.modifiers);
+                Self::step(ctx.selection.ids().to_vec(), applied, desired)
+                    .map(|e| vec![ToolAction::Edit(e)])
+                    .unwrap_or_default()
+            }
+
+            DragState::Rotating {
+                center,
+                start_angle,
+                applied,
+            } => {
+                let current = (ctx.world.y - center.y).atan2(ctx.world.x - center.x);
+                let mut angle = current - *start_angle;
+                if ctx.modifiers.shift {
+                    let snap = ROTATE_SNAP_DEGREES.to_radians();
+                    angle = (angle / snap).round() * snap;
+                }
+                let desired = Affine::translate((center.x, center.y))
+                    * Affine::rotate(angle)
+                    * Affine::translate((-center.x, -center.y));
+                Self::step(ctx.selection.ids().to_vec(), applied, desired)
+                    .map(|e| vec![ToolAction::Edit(e)])
+                    .unwrap_or_default()
+            }
+        }
+    }
+}
+
+impl Tool for SelectTool {
+    fn name(&self) -> &'static str {
+        "Select"
+    }
+
+    fn on_pointer_down(&mut self, ctx: &mut ToolContext<'_>) -> Vec<ToolAction> {
+        let bounds = ctx.selection.bounds(ctx.doc);
+
+        // A handle takes priority over whatever shape is beneath it.
+        if let Some(handle) = Self::handle_at(bounds, ctx.world, ctx.px_per_mm)
+            && let Some(start) = bounds
+        {
+            self.state = if handle == Handle::Rotate {
+                let center = start.center();
+                DragState::Rotating {
+                    center,
+                    start_angle: (ctx.world.y - center.y).atan2(ctx.world.x - center.x),
+                    applied: Affine::IDENTITY,
+                }
+            } else {
+                DragState::Scaling {
+                    handle,
+                    start_bounds: start,
+                    applied: Affine::IDENTITY,
+                }
+            };
+            return vec![ToolAction::BeginGesture];
+        }
+
+        let tolerance = ctx.world_distance(HANDLE_RADIUS_PX);
+        let hit = ctx.doc.hit_test(ctx.world, tolerance);
+
+        // Pressing an already-selected shape starts a move of the whole
+        // selection; pressing an unselected one selects it first. Re-selecting
+        // on press would otherwise make it impossible to drag a multi-selection.
+        if let Some(id) = hit
+            && !ctx.selection.contains(id)
+        {
+            ctx.selection.apply(Some(id), ctx.modifiers.select_mode());
+        }
+
+        self.state = DragState::Pending {
+            origin: ctx.world,
+            hit,
+        };
+        vec![ToolAction::Repaint]
+    }
+
+    fn on_pointer_move(&mut self, ctx: &mut ToolContext<'_>) -> Vec<ToolAction> {
+        let mut actions = Vec::new();
+
+        // Promote a pending press into a drag, then fall through and handle the
+        // drag in this same event. Returning early here would swallow the very
+        // frame that started the gesture, so a drag made of a single move event
+        // would do nothing at all.
+        if let DragState::Pending { origin, hit } = self.state {
+            let threshold = ctx.world_distance(DRAG_THRESHOLD_PX);
+            if (ctx.world - origin).hypot() < threshold {
+                return actions;
+            }
+            self.state = if hit.is_some() && !ctx.selection.is_empty() {
+                DragState::Moving {
+                    origin,
+                    applied: Affine::IDENTITY,
+                }
+            } else {
+                DragState::Band {
+                    origin,
+                    current: ctx.world,
+                }
+            };
+            actions.push(ToolAction::BeginGesture);
+        }
+
+        actions.extend(self.continue_drag(ctx));
+        actions
+    }
+
+    fn on_pointer_up(&mut self, ctx: &mut ToolContext<'_>) -> Vec<ToolAction> {
+        let state = std::mem::replace(&mut self.state, DragState::Idle);
+        match state {
+            DragState::Idle => Vec::new(),
+
+            // A press that never became a drag is a click.
+            DragState::Pending { hit, .. } => {
+                // An already-selected shape only resolves on release, so that
+                // pressing it could have started a drag instead.
+                if hit.is_none() || ctx.modifiers.select_mode() != SelectMode::Replace {
+                    ctx.selection.apply(hit, ctx.modifiers.select_mode());
+                } else if let Some(id) = hit {
+                    ctx.selection.apply(Some(id), SelectMode::Replace);
+                }
+                vec![ToolAction::Repaint]
+            }
+
+            DragState::Band { origin, current } => {
+                let rect = Rect::from_points(origin, current);
+                let found = ctx.doc.shapes_within(rect);
+                match ctx.modifiers.select_mode() {
+                    SelectMode::Replace => ctx.selection.set(found),
+                    _ => {
+                        for id in found {
+                            ctx.selection.add(id);
+                        }
+                    }
+                }
+                vec![ToolAction::EndGesture, ToolAction::Repaint]
+            }
+
+            DragState::Moving { .. } | DragState::Scaling { .. } | DragState::Rotating { .. } => {
+                vec![ToolAction::EndGesture, ToolAction::Repaint]
+            }
+        }
+    }
+
+    fn on_key(&mut self, key: ToolKey, ctx: &mut ToolContext<'_>) -> Vec<ToolAction> {
+        match key {
+            ToolKey::Escape => {
+                // Put back whatever the drag has applied so far, so an aborted
+                // gesture leaves no trace rather than a half-finished one.
+                let state = std::mem::replace(&mut self.state, DragState::Idle);
+                let applied = match state {
+                    DragState::Moving { applied, .. }
+                    | DragState::Scaling { applied, .. }
+                    | DragState::Rotating { applied, .. } => Some(applied),
+                    _ => None,
+                };
+                match applied {
+                    Some(applied) => vec![
+                        ToolAction::Edit(Box::new(TransformShapes::new(
+                            ctx.selection.ids().to_vec(),
+                            applied.inverse(),
+                        ))),
+                        ToolAction::EndGesture,
+                    ],
+                    None => vec![ToolAction::Repaint],
+                }
+            }
+
+            ToolKey::Delete => {
+                if ctx.selection.is_empty() {
+                    return Vec::new();
+                }
+                let ids = ctx.selection.ids().to_vec();
+                ctx.selection.clear();
+                vec![ToolAction::Edit(Box::new(DeleteShapes::new(ids)))]
+            }
+
+            ToolKey::Nudge(dx, dy) => {
+                if ctx.selection.is_empty() {
+                    return Vec::new();
+                }
+                // A larger step with shift, the usual convention.
+                let step = if ctx.modifiers.shift { 10.0 } else { 1.0 };
+                vec![ToolAction::Edit(Box::new(TransformShapes::translate(
+                    ctx.selection.ids().to_vec(),
+                    f64::from(dx) * step,
+                    f64::from(dy) * step,
+                )))]
+            }
+        }
+    }
+
+    fn band(&self) -> Option<Rect> {
+        match &self.state {
+            DragState::Band { origin, current } => Some(Rect::from_points(*origin, *current)),
+            _ => None,
+        }
+    }
+
+    fn is_dragging(&self) -> bool {
+        !matches!(self.state, DragState::Idle)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hburn_doc::{History, Shape};
+    use hburn_geom::Shape as _;
+
+    fn doc_with_two() -> (Document, ShapeId, ShapeId) {
+        let mut doc = Document::new();
+        let a = doc.add(Shape::path(Rect::new(0.0, 0.0, 20.0, 20.0).to_path(0.01)));
+        let b = doc.add(Shape::path(Rect::new(50.0, 0.0, 70.0, 20.0).to_path(0.01)));
+        (doc, a, b)
+    }
+
+    /// Run a tool interaction, applying its actions to a real history stack.
+    struct Harness {
+        doc: Document,
+        selection: Selection,
+        history: History,
+        tool: SelectTool,
+    }
+
+    impl Harness {
+        fn new(doc: Document) -> Self {
+            Self {
+                doc,
+                selection: Selection::new(),
+                history: History::new(),
+                tool: SelectTool::new(),
+            }
+        }
+
+        fn run(&mut self, world: Point, modifiers: Modifiers, phase: Phase) {
+            let actions = {
+                let mut ctx = ToolContext {
+                    doc: &self.doc,
+                    selection: &mut self.selection,
+                    world,
+                    modifiers,
+                    px_per_mm: 2.0,
+                };
+                match phase {
+                    Phase::Down => self.tool.on_pointer_down(&mut ctx),
+                    Phase::Move => self.tool.on_pointer_move(&mut ctx),
+                    Phase::Up => self.tool.on_pointer_up(&mut ctx),
+                }
+            };
+            self.dispatch(actions);
+        }
+
+        fn key(&mut self, key: ToolKey, modifiers: Modifiers) {
+            let actions = {
+                let mut ctx = ToolContext {
+                    doc: &self.doc,
+                    selection: &mut self.selection,
+                    world: Point::new(0.0, 0.0),
+                    modifiers,
+                    px_per_mm: 2.0,
+                };
+                self.tool.on_key(key, &mut ctx)
+            };
+            self.dispatch(actions);
+        }
+
+        fn dispatch(&mut self, actions: Vec<ToolAction>) {
+            for action in actions {
+                match action {
+                    ToolAction::Edit(edit) => self.history.push(&mut self.doc, edit),
+                    ToolAction::BeginGesture => self.history.begin_gesture(),
+                    ToolAction::EndGesture => self.history.end_gesture(),
+                    ToolAction::Repaint => {}
+                }
+            }
+        }
+
+        fn bounds_of(&self, id: ShapeId) -> Rect {
+            self.doc.get(id).expect("shape").bounds().expect("bounds")
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Phase {
+        Down,
+        Move,
+        Up,
+    }
+
+    const PLAIN: Modifiers = Modifiers {
+        shift: false,
+        ctrl: false,
+        alt: false,
+    };
+    const SHIFT: Modifiers = Modifiers {
+        shift: true,
+        ctrl: false,
+        alt: false,
+    };
+
+    #[test]
+    fn clicking_an_outline_selects_it() {
+        let (doc, a, _) = doc_with_two();
+        let mut h = Harness::new(doc);
+
+        h.run(Point::new(0.0, 10.0), PLAIN, Phase::Down);
+        h.run(Point::new(0.0, 10.0), PLAIN, Phase::Up);
+        assert_eq!(h.selection.ids(), &[a]);
+    }
+
+    #[test]
+    fn clicking_empty_space_clears_the_selection() {
+        let (doc, a, _) = doc_with_two();
+        let mut h = Harness::new(doc);
+        h.selection.set(vec![a]);
+
+        h.run(Point::new(300.0, 300.0), PLAIN, Phase::Down);
+        h.run(Point::new(300.0, 300.0), PLAIN, Phase::Up);
+        assert!(h.selection.is_empty());
+    }
+
+    #[test]
+    fn a_press_that_barely_moves_is_a_click_not_a_drag() {
+        // No hand presses and releases at exactly one coordinate, so without a
+        // threshold every click would nudge the selection.
+        let (doc, a, _) = doc_with_two();
+        let mut h = Harness::new(doc);
+        let before = h.bounds_of(a);
+
+        h.run(Point::new(0.0, 10.0), PLAIN, Phase::Down);
+        h.run(Point::new(0.2, 10.1), PLAIN, Phase::Move);
+        h.run(Point::new(0.2, 10.1), PLAIN, Phase::Up);
+
+        assert_eq!(h.bounds_of(a), before, "a click moved the shape");
+        assert_eq!(h.selection.ids(), &[a]);
+        assert!(!h.history.can_undo(), "a click created an undo entry");
+    }
+
+    #[test]
+    fn dragging_a_selected_shape_moves_it_in_one_undo_step() {
+        let (doc, a, _) = doc_with_two();
+        let mut h = Harness::new(doc);
+
+        h.run(Point::new(0.0, 10.0), PLAIN, Phase::Down);
+        // Several move events, as a real drag produces.
+        for step in 1..=10 {
+            h.run(Point::new(f64::from(step) * 3.0, 10.0), PLAIN, Phase::Move);
+        }
+        h.run(Point::new(30.0, 10.0), PLAIN, Phase::Up);
+
+        let after = h.bounds_of(a);
+        assert!((after.x0 - 30.0).abs() < 1e-6, "moved to {:?}", after);
+
+        assert!(h.history.undo(&mut h.doc));
+        let restored = h.bounds_of(a);
+        assert!(restored.x0.abs() < 1e-6, "one undo should restore it fully");
+        assert!(!h.history.can_undo(), "drag should be a single entry");
+    }
+
+    #[test]
+    fn shift_constrains_a_move_to_one_axis() {
+        let (doc, a, _) = doc_with_two();
+        let mut h = Harness::new(doc);
+
+        h.run(Point::new(0.0, 10.0), PLAIN, Phase::Down);
+        h.run(Point::new(30.0, 18.0), SHIFT, Phase::Move);
+        h.run(Point::new(30.0, 18.0), SHIFT, Phase::Up);
+
+        let after = h.bounds_of(a);
+        assert!((after.x0 - 30.0).abs() < 1e-6, "{after:?}");
+        assert!(after.y0.abs() < 1e-6, "Y should not have moved: {after:?}");
+    }
+
+    #[test]
+    fn dragging_empty_space_rubber_bands() {
+        let (doc, a, b) = doc_with_two();
+        let mut h = Harness::new(doc);
+
+        h.run(Point::new(-10.0, -10.0), PLAIN, Phase::Down);
+        h.run(Point::new(30.0, 30.0), PLAIN, Phase::Move);
+        assert!(h.tool.band().is_some(), "no band while dragging");
+        h.run(Point::new(30.0, 30.0), PLAIN, Phase::Up);
+
+        assert_eq!(
+            h.selection.ids(),
+            &[a],
+            "band should take only the enclosed shape"
+        );
+        assert!(!h.selection.contains(b));
+        assert!(h.tool.band().is_none(), "band should clear on release");
+    }
+
+    #[test]
+    fn a_corner_handle_scales_about_the_opposite_corner() {
+        let (doc, a, _) = doc_with_two();
+        let mut h = Harness::new(doc);
+        h.selection.set(vec![a]);
+
+        // Grab the north-east corner of the 0..20 box and drag it to 40,40.
+        let handle = Handle::NorthEast.position(h.bounds_of(a), 0.0);
+        h.run(handle, PLAIN, Phase::Down);
+        h.run(Point::new(40.0, 40.0), PLAIN, Phase::Move);
+        h.run(Point::new(40.0, 40.0), PLAIN, Phase::Up);
+
+        let after = h.bounds_of(a);
+        assert!(
+            after.x0.abs() < 1e-6 && after.y0.abs() < 1e-6,
+            "anchor moved: {after:?}"
+        );
+        assert!((after.width() - 40.0).abs() < 1e-6, "{after:?}");
+        assert!((after.height() - 40.0).abs() < 1e-6, "{after:?}");
+    }
+
+    #[test]
+    fn an_edge_handle_scales_only_one_axis() {
+        let (doc, a, _) = doc_with_two();
+        let mut h = Harness::new(doc);
+        h.selection.set(vec![a]);
+
+        let handle = Handle::East.position(h.bounds_of(a), 0.0);
+        h.run(handle, PLAIN, Phase::Down);
+        h.run(Point::new(60.0, 10.0), PLAIN, Phase::Move);
+        h.run(Point::new(60.0, 10.0), PLAIN, Phase::Up);
+
+        let after = h.bounds_of(a);
+        assert!((after.width() - 60.0).abs() < 1e-6, "{after:?}");
+        assert!(
+            (after.height() - 20.0).abs() < 1e-6,
+            "height changed: {after:?}"
+        );
+    }
+
+    #[test]
+    fn scaling_cannot_collapse_a_shape_to_nothing() {
+        // A zero scale is not invertible, so TransformShapes::revert could not
+        // undo it — the shape would be gone for good.
+        let (doc, a, _) = doc_with_two();
+        let mut h = Harness::new(doc);
+        h.selection.set(vec![a]);
+
+        let handle = Handle::NorthEast.position(h.bounds_of(a), 0.0);
+        h.run(handle, PLAIN, Phase::Down);
+        // Drag the handle exactly onto its anchor.
+        h.run(Point::new(0.0, 0.0), PLAIN, Phase::Move);
+        h.run(Point::new(0.0, 0.0), PLAIN, Phase::Up);
+
+        let after = h.bounds_of(a);
+        assert!(
+            after.width() > 0.0 && after.height() > 0.0,
+            "collapsed: {after:?}"
+        );
+
+        assert!(h.history.undo(&mut h.doc));
+        let restored = h.bounds_of(a);
+        assert!(
+            (restored.width() - 20.0).abs() < 1e-6,
+            "undo failed: {restored:?}"
+        );
+    }
+
+    #[test]
+    fn rotating_preserves_size_and_undoes_cleanly() {
+        let (doc, a, _) = doc_with_two();
+        let mut h = Harness::new(doc);
+        h.selection.set(vec![a]);
+
+        let bounds = h.bounds_of(a);
+        let handle = Handle::Rotate.position(bounds, ROTATE_OFFSET_PX / 2.0);
+        h.run(handle, PLAIN, Phase::Down);
+        // Quarter turn: from straight up to straight right of the centre.
+        let center = bounds.center();
+        h.run(Point::new(center.x + 40.0, center.y), PLAIN, Phase::Move);
+        h.run(Point::new(center.x + 40.0, center.y), PLAIN, Phase::Up);
+
+        let after = h.bounds_of(a);
+        assert!(
+            (after.width() - 20.0).abs() < 1e-6 && (after.height() - 20.0).abs() < 1e-6,
+            "rotation changed the size: {after:?}"
+        );
+
+        assert!(h.history.undo(&mut h.doc));
+        assert_eq!(h.bounds_of(a), bounds, "rotation did not undo cleanly");
+    }
+
+    #[test]
+    fn escape_abandons_a_drag_without_a_trace() {
+        let (doc, a, _) = doc_with_two();
+        let mut h = Harness::new(doc);
+        let before = h.bounds_of(a);
+
+        h.run(Point::new(0.0, 10.0), PLAIN, Phase::Down);
+        h.run(Point::new(80.0, 60.0), PLAIN, Phase::Move);
+        h.key(ToolKey::Escape, PLAIN);
+
+        let after = h.bounds_of(a);
+        assert!(
+            (after.x0 - before.x0).abs() < 1e-6 && (after.y0 - before.y0).abs() < 1e-6,
+            "escape left the shape at {after:?}"
+        );
+        assert!(!h.tool.is_dragging());
+    }
+
+    #[test]
+    fn delete_removes_the_selection_and_undo_brings_it_back() {
+        let (doc, a, _) = doc_with_two();
+        let mut h = Harness::new(doc);
+        h.selection.set(vec![a]);
+
+        h.key(ToolKey::Delete, PLAIN);
+        assert_eq!(h.doc.len(), 1);
+        assert!(h.selection.is_empty());
+
+        assert!(h.history.undo(&mut h.doc));
+        assert_eq!(h.doc.len(), 2);
+    }
+
+    #[test]
+    fn arrow_keys_nudge_by_a_millimetre_and_shift_by_ten() {
+        let (doc, a, _) = doc_with_two();
+        let mut h = Harness::new(doc);
+        h.selection.set(vec![a]);
+
+        h.key(ToolKey::Nudge(1, 0), PLAIN);
+        assert!((h.bounds_of(a).x0 - 1.0).abs() < 1e-6);
+
+        h.key(ToolKey::Nudge(0, 1), SHIFT);
+        assert!((h.bounds_of(a).y0 - 10.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn dragging_a_multi_selection_moves_all_of_it() {
+        // Pressing an already-selected shape must not reduce the selection to
+        // that one shape, or multi-shape drags would be impossible.
+        let (doc, a, b) = doc_with_two();
+        let mut h = Harness::new(doc);
+        h.selection.set(vec![a, b]);
+
+        // Press on a's top edge, well clear of any handle on the combined
+        // selection bounds — a handle would scale rather than move.
+        h.run(Point::new(10.0, 20.0), PLAIN, Phase::Down);
+        assert_eq!(h.selection.len(), 2, "press collapsed the selection");
+
+        h.run(Point::new(35.0, 20.0), PLAIN, Phase::Move);
+        h.run(Point::new(35.0, 20.0), PLAIN, Phase::Up);
+
+        assert!(
+            (h.bounds_of(a).x0 - 25.0).abs() < 1e-6,
+            "a at {:?}",
+            h.bounds_of(a)
+        );
+        assert!(
+            (h.bounds_of(b).x0 - 75.0).abs() < 1e-6,
+            "b at {:?}",
+            h.bounds_of(b)
+        );
+    }
+
+    #[test]
+    fn a_handle_takes_priority_over_the_shape_beneath_it() {
+        // Handles sit on the selection's edge, which is exactly where the
+        // shape's own outline is. If the shape won, the edge handles would be
+        // unreachable and only corners would work.
+        let (doc, a, _) = doc_with_two();
+        let mut h = Harness::new(doc);
+        h.selection.set(vec![a]);
+
+        // The west handle of a 0..20 box sits at (0, 10) — right on the
+        // outline, so a hit test would find the shape there too.
+        h.run(Point::new(0.0, 10.0), PLAIN, Phase::Down);
+        h.run(Point::new(-20.0, 10.0), PLAIN, Phase::Move);
+        h.run(Point::new(-20.0, 10.0), PLAIN, Phase::Up);
+
+        let after = h.bounds_of(a);
+        assert!(
+            (after.width() - 40.0).abs() < 1e-6,
+            "should have scaled: {after:?}"
+        );
+        assert!(
+            (after.x1 - 20.0).abs() < 1e-6,
+            "east edge should be pinned: {after:?}"
+        );
+    }
+
+    #[test]
+    fn shift_click_extends_the_selection() {
+        let (doc, a, b) = doc_with_two();
+        let mut h = Harness::new(doc);
+
+        h.run(Point::new(0.0, 10.0), PLAIN, Phase::Down);
+        h.run(Point::new(0.0, 10.0), PLAIN, Phase::Up);
+        h.run(Point::new(50.0, 10.0), SHIFT, Phase::Down);
+        h.run(Point::new(50.0, 10.0), SHIFT, Phase::Up);
+
+        assert_eq!(h.selection.len(), 2);
+        assert!(h.selection.contains(a) && h.selection.contains(b));
+    }
+
+    #[test]
+    fn handles_are_only_found_near_the_selection() {
+        let bounds = Rect::new(0.0, 0.0, 20.0, 20.0);
+        assert_eq!(
+            SelectTool::handle_at(Some(bounds), Point::new(20.0, 20.0), 2.0),
+            Some(Handle::NorthEast)
+        );
+        assert_eq!(
+            SelectTool::handle_at(Some(bounds), Point::new(10.0, 10.0), 2.0),
+            None,
+            "the centre is not a handle"
+        );
+        assert_eq!(SelectTool::handle_at(None, Point::new(0.0, 0.0), 2.0), None);
+    }
+
+    #[test]
+    fn handle_hit_radius_follows_zoom() {
+        // Handles are a fixed size on screen, so their world-space radius has
+        // to shrink as you zoom in or they would swallow the whole shape.
+        let bounds = Rect::new(0.0, 0.0, 20.0, 20.0);
+        let near_corner = Point::new(22.0, 22.0);
+        assert!(
+            SelectTool::handle_at(Some(bounds), near_corner, 1.0).is_some(),
+            "should hit when zoomed out"
+        );
+        assert!(
+            SelectTool::handle_at(Some(bounds), near_corner, 50.0).is_none(),
+            "should miss when zoomed in"
+        );
+    }
+}

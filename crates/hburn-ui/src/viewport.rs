@@ -4,9 +4,26 @@
 //! line geometry to a wgpu paint callback rendered inside egui's own render
 //! pass.
 
+use crate::tool::{Modifiers, Tool, ToolAction, ToolContext, ToolKey};
 use egui_wgpu::{CallbackTrait, wgpu};
+use hburn_doc::{Document, Selection};
 use hburn_geom::{Point, Rect, Vec2};
 use hburn_render::{Camera, CameraUniform, CanvasTheme, LineBatch, SceneRenderer, build_bed};
+use hburn_toolpath::Toolpath;
+
+/// Everything the canvas needs from the application for one frame.
+///
+/// Passed as a struct rather than as seven arguments, and holding `&mut` only
+/// for what the tool genuinely mutates.
+pub struct CanvasState<'a> {
+    pub doc: &'a Document,
+    pub selection: &'a mut Selection,
+    pub tool: &'a mut dyn Tool,
+    /// When set, the canvas shows this instead of the document.
+    pub toolpath: Option<&'a Toolpath>,
+    pub preview_limit: Option<usize>,
+    pub show_travels: bool,
+}
 
 /// Zoom sensitivity per unit of scroll delta.
 ///
@@ -51,20 +68,17 @@ impl Viewport {
 
     /// Draw the canvas and process interaction.
     ///
-    /// When `toolpath` is given the canvas shows the generated job instead of
+    /// When a toolpath is given the canvas shows the generated job instead of
     /// the document, so the operator is looking at what will actually run
-    /// rather than at what they drew.
-    pub fn ui(
-        &mut self,
-        ui: &mut egui::Ui,
-        doc: &hburn_doc::Document,
-        toolpath: Option<&hburn_toolpath::Toolpath>,
-        preview_limit: Option<usize>,
-        show_travels: bool,
-    ) {
+    /// rather than at what they drew. Editing is suppressed in that mode: the
+    /// preview is a report, not something to drag around.
+    ///
+    /// Returns whatever the active tool wants done, for the caller to route
+    /// through the history stack.
+    pub fn ui(&mut self, ui: &mut egui::Ui, state: &mut CanvasState<'_>) -> Vec<ToolAction> {
         let available = ui.available_size();
         if available.x < 1.0 || available.y < 1.0 {
-            return;
+            return Vec::new();
         }
         let (rect, response) = ui.allocate_exact_size(available, egui::Sense::click_and_drag());
 
@@ -81,10 +95,17 @@ impl Viewport {
         );
 
         self.handle_input(ui, &response, rect, ppp);
+        // Editing is disabled while previewing a generated job: the preview is
+        // a report of what will run, and dragging it would only desynchronise
+        // it from the document it came from.
+        let actions = if state.toolpath.is_some() {
+            Vec::new()
+        } else {
+            self.handle_tool(ui, &response, rect, ppp, state)
+        };
 
         // Rebuild geometry for this frame. Cheap because it is clipped to the
-        // visible region; when the document model lands in M1 this is where the
-        // cached per-shape tessellation gets appended.
+        // visible region.
         self.batch.clear();
         build_bed(
             &mut self.batch,
@@ -94,25 +115,28 @@ impl Viewport {
             &self.theme,
         );
 
-        match toolpath {
+        match state.toolpath {
             Some(toolpath) => {
                 hburn_render::build_job_bounds(&mut self.batch, toolpath, self.theme.out_of_bounds);
                 let head = hburn_render::build_toolpath(
                     &mut self.batch,
                     toolpath,
-                    doc,
-                    preview_limit,
-                    show_travels,
+                    state.doc,
+                    state.preview_limit,
+                    state.show_travels,
                 );
                 // Only mark the head while scrubbing; at full extent it would
                 // just sit on the last vertex and add noise.
                 if let Some(head) = head
-                    && preview_limit.is_some()
+                    && state.preview_limit.is_some()
                 {
                     hburn_render::build_head_marker(&mut self.batch, head, self.camera.px_per_mm);
                 }
             }
-            None => hburn_render::build_document(&mut self.batch, doc, self.camera.px_per_mm),
+            None => {
+                hburn_render::build_document(&mut self.batch, state.doc, self.camera.px_per_mm);
+                self.draw_selection(state);
+            }
         }
 
         self.last_vertex_count = self.batch.len();
@@ -125,6 +149,121 @@ impl Viewport {
                 uniform,
             },
         ));
+
+        actions
+    }
+
+    /// Draw the selection box, handles and any rubber band.
+    fn draw_selection(&mut self, state: &CanvasState<'_>) {
+        if let Some(band) = state.tool.band() {
+            hburn_render::build_band(&mut self.batch, band);
+        }
+
+        let Some(bounds) = state.selection.bounds(state.doc) else {
+            return;
+        };
+        let offset = crate::tool::ROTATE_OFFSET_PX / self.camera.px_per_mm;
+        let handles: Vec<Point> = crate::tool::Handle::ALL
+            .into_iter()
+            .map(|h| h.position(bounds, offset))
+            .collect();
+
+        hburn_render::build_selection(
+            &mut self.batch,
+            bounds,
+            self.camera.px_per_mm,
+            crate::tool::ROTATE_OFFSET_PX,
+            &handles,
+        );
+    }
+
+    /// Route pointer events to the active tool.
+    fn handle_tool(
+        &mut self,
+        ui: &egui::Ui,
+        response: &egui::Response,
+        rect: egui::Rect,
+        ppp: f64,
+        state: &mut CanvasState<'_>,
+    ) -> Vec<ToolAction> {
+        let center = rect.center();
+        let to_world = |pos: egui::Pos2| -> Point {
+            self.camera.screen_to_world(Vec2::new(
+                f64::from(pos.x - center.x) * ppp,
+                f64::from(pos.y - center.y) * ppp,
+            ))
+        };
+
+        let modifiers = ui.input(|i| Modifiers {
+            shift: i.modifiers.shift,
+            ctrl: i.modifiers.command,
+            alt: i.modifiers.alt,
+        });
+
+        let world = response
+            .interact_pointer_pos()
+            .or_else(|| response.hover_pos())
+            .map_or_else(|| Point::new(0.0, 0.0), to_world);
+
+        let mut ctx = ToolContext {
+            doc: state.doc,
+            selection: state.selection,
+            world,
+            modifiers,
+            px_per_mm: self.camera.px_per_mm,
+        };
+
+        let mut actions = Vec::new();
+
+        // A click and a drag are separate egui events; the tool needs a
+        // down/up pair either way.
+        if response.drag_started_by(egui::PointerButton::Primary) {
+            log::debug!("tool: drag start at {world:?}");
+            actions.extend(state.tool.on_pointer_down(&mut ctx));
+        }
+        if response.dragged_by(egui::PointerButton::Primary) {
+            actions.extend(state.tool.on_pointer_move(&mut ctx));
+        }
+        if response.drag_stopped_by(egui::PointerButton::Primary) {
+            log::debug!("tool: drag stop at {world:?}");
+            actions.extend(state.tool.on_pointer_up(&mut ctx));
+            log::debug!("tool: selection now {}", ctx.selection.len());
+        }
+        if response.clicked() {
+            actions.extend(state.tool.on_pointer_down(&mut ctx));
+            actions.extend(state.tool.on_pointer_up(&mut ctx));
+        }
+
+        // Keys only apply when the canvas has focus, so Delete in a text field
+        // does not wipe the selection.
+        if response.hovered() || response.has_focus() {
+            let keys = ui.input(|i| {
+                let mut keys = Vec::new();
+                if i.key_pressed(egui::Key::Escape) {
+                    keys.push(ToolKey::Escape);
+                }
+                if i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace) {
+                    keys.push(ToolKey::Delete);
+                }
+                for (key, dx, dy) in [
+                    (egui::Key::ArrowLeft, -1, 0),
+                    (egui::Key::ArrowRight, 1, 0),
+                    // Screen up is world +Y.
+                    (egui::Key::ArrowUp, 0, 1),
+                    (egui::Key::ArrowDown, 0, -1),
+                ] {
+                    if i.key_pressed(key) {
+                        keys.push(ToolKey::Nudge(dx, dy));
+                    }
+                }
+                keys
+            });
+            for key in keys {
+                actions.extend(state.tool.on_key(key, &mut ctx));
+            }
+        }
+
+        actions
     }
 
     fn handle_input(
@@ -145,10 +284,11 @@ impl Viewport {
             )
         };
 
-        // Pan: middle-drag always, primary-drag until a selection tool exists
-        // in M1, at which point primary belongs to the tool.
+        // Primary belongs to the select tool now, so panning is middle or
+        // right drag. Space-drag would be the third convention but conflicts
+        // with using space as a shortcut later.
         if response.dragged_by(egui::PointerButton::Middle)
-            || response.dragged_by(egui::PointerButton::Primary)
+            || response.dragged_by(egui::PointerButton::Secondary)
         {
             let d = response.drag_delta();
             self.camera
