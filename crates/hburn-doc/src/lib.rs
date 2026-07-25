@@ -19,9 +19,13 @@
 //! resurrected slot to an unrelated object.
 
 pub mod document;
+pub mod image;
 pub mod layer;
 
-pub use document::{Document, DocumentMeta, Geometry, SCHEMA_VERSION, Shape, ShapeId};
+pub use document::{
+    Document, DocumentMeta, Geometry, ImageAdjustments, ImageId, SCHEMA_VERSION, Shape, ShapeId,
+};
+pub use image::ImageData;
 pub use layer::{
     CUT_LAYER_COUNT, CutSettings, DitherMode, Layer, LayerMode, TOOL_LAYER_COUNT, TOTAL_LAYERS,
     default_layer_color, default_layers,

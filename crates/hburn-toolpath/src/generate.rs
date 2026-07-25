@@ -70,14 +70,23 @@ pub fn generate(doc: &Document, opts: &GenerateOptions) -> Result<Toolpath, Tool
             });
         }
 
-        // Flatten every shape on this layer to world-space polylines.
+        // Split the layer's shapes by what they can produce. An image's
+        // "world path" is only its placement rectangle, so treating it as a
+        // contour would cut a box around the picture.
         let mut contours: Vec<Polyline> = Vec::new();
+        let mut images: Vec<hburn_doc::ShapeId> = Vec::new();
         for id in shape_ids {
             let Some(shape) = doc.get(id) else { continue };
-            contours.extend(flatten_bezpath(&shape.world_path(), MACHINE_TOLERANCE_MM));
+            if shape.is_image() {
+                images.push(id);
+            } else {
+                contours.extend(flatten_bezpath(&shape.world_path(), MACHINE_TOLERANCE_MM));
+            }
         }
         contours.retain(|c| c.len() >= 2);
-        if contours.is_empty() {
+
+        let wants_images = settings.mode == LayerMode::Image;
+        if (wants_images && images.is_empty()) || (!wants_images && contours.is_empty()) {
             continue;
         }
 
@@ -115,6 +124,11 @@ pub fn generate(doc: &Document, opts: &GenerateOptions) -> Result<Toolpath, Tool
             if settings.z_step != 0.0 || settings.z_offset != 0.0 {
                 let z = settings.z_offset + settings.z_step * f64::from(pass);
                 toolpath.push(Op::ZMove { z });
+            }
+
+            if wants_images {
+                head = emit_images(&mut toolpath, doc, &images, &settings, head);
+                continue;
             }
 
             // Fill first, then outline. Burning the outline before clearing the
@@ -185,6 +199,86 @@ fn emit_outlines(
             head = contour.end().unwrap_or(start);
         }
     }
+    head
+}
+
+/// Emit raster engraving for every image shape on a layer.
+///
+/// Each image is processed independently: adjustments are per-shape, so two
+/// copies of one photo can be tuned differently and must not be merged.
+fn emit_images(
+    toolpath: &mut Toolpath,
+    doc: &Document,
+    shape_ids: &[hburn_doc::ShapeId],
+    settings: &CutSettings,
+    mut head: Point,
+) -> Point {
+    let scan_options = hburn_raster::ScanOptions {
+        interval: settings.interval,
+        overscan: settings.overscan,
+        bidirectional: settings.bidirectional,
+        ..Default::default()
+    };
+
+    for &id in shape_ids {
+        let Some(shape) = doc.get(id) else { continue };
+        let (Some(image_id), Some(area)) = (shape.image_id(), shape.image_area()) else {
+            continue;
+        };
+        let (Some(data), Some(adjustments)) = (doc.image(image_id), shape.adjustments()) else {
+            continue;
+        };
+        let Some(gray) = hburn_raster::GrayImage::new(data.width, data.height, data.pixels.clone())
+        else {
+            continue;
+        };
+
+        let adjusted = hburn_raster::apply(
+            &gray,
+            &hburn_raster::Adjustments {
+                brightness: adjustments.brightness,
+                contrast: adjustments.contrast,
+                gamma: adjustments.gamma,
+                invert: adjustments.invert,
+            },
+        );
+        let power_map = hburn_raster::to_power_map(&adjusted, settings.dither);
+
+        for row in hburn_raster::generate_scanlines(&power_map, area, &scan_options) {
+            // Same reasoning as the vector fill: the lead-in is a G1 at zero
+            // power, not a rapid, so the planner carries speed into the first
+            // burn instead of decelerating to a stop at the image edge.
+            toolpath.push(Op::Rapid { to: row.lead_in });
+
+            let mut cursor = row.lead_in;
+            for segment in &row.segments {
+                if (segment.start - cursor).hypot() > EPSILON {
+                    toolpath.push(Op::Cut {
+                        to: segment.start,
+                        feed: settings.speed,
+                        power: 0.0,
+                    });
+                }
+                toolpath.push(Op::Cut {
+                    to: segment.end,
+                    feed: settings.speed,
+                    power: f64::from(segment.power) * settings.max_power,
+                });
+                cursor = segment.end;
+            }
+
+            if (row.lead_out - cursor).hypot() > EPSILON {
+                toolpath.push(Op::Cut {
+                    to: row.lead_out,
+                    feed: settings.speed,
+                    power: 0.0,
+                });
+                cursor = row.lead_out;
+            }
+            head = cursor;
+        }
+    }
+
     head
 }
 
@@ -545,6 +639,200 @@ mod tests {
         doc.layer_mut(0).expect("layer 0").settings.passes = 2;
         let tp = generate(&doc, &GenerateOptions::default()).expect("generates");
         assert!((tp.cut_distance() - 200.0).abs() < 1e-6);
+    }
+
+    /// A document holding one image on an Image-mode layer.
+    fn image_doc(width: u32, height: u32, pixels: Vec<u8>, area_mm: f64) -> Document {
+        let mut doc = Document::new();
+        let data = hburn_doc::ImageData::new(width, height, pixels, "test.png".into())
+            .expect("valid image");
+        doc.add_image(data, Rect::new(0.0, 0.0, area_mm, area_mm));
+
+        let layer = doc.layer_mut(0).expect("layer 0");
+        layer.output = true;
+        layer.settings.mode = LayerMode::Image;
+        layer.settings.speed = 3000.0;
+        layer.settings.max_power = 0.8;
+        layer.settings.interval = 0.5;
+        layer.settings.overscan = 0.0;
+        layer.settings.bidirectional = false;
+        doc
+    }
+
+    #[test]
+    fn image_mode_engraves_a_solid_black_square() {
+        // 20mm square, all black, 0.5mm interval: 40 rows of 20mm.
+        let doc = image_doc(20, 20, vec![0; 400], 20.0);
+        let tp = generate(&doc, &GenerateOptions::default()).expect("generates");
+
+        let expected = 40.0 * 20.0;
+        let error = (tp.cut_distance() - expected).abs() / expected;
+        assert!(
+            error < 0.05,
+            "cut {}mm, expected ~{expected}",
+            tp.cut_distance()
+        );
+    }
+
+    #[test]
+    fn a_blank_image_produces_nothing_to_cut() {
+        // All white burns nothing, so generation must say so rather than
+        // emitting a job that looks valid and does nothing.
+        let doc = image_doc(20, 20, vec![255; 400], 20.0);
+        assert_eq!(
+            generate(&doc, &GenerateOptions::default()),
+            Err(ToolpathError::NothingToCut)
+        );
+    }
+
+    #[test]
+    fn image_power_scales_with_pixel_darkness_and_layer_power() {
+        // Left half black, right half mid-grey.
+        let mut pixels = Vec::new();
+        for _ in 0..8 {
+            pixels.extend_from_slice(&[0, 0, 0, 0, 128, 128, 128, 128]);
+        }
+        let doc = image_doc(8, 8, pixels, 8.0);
+        let tp = generate(&doc, &GenerateOptions::default()).expect("generates");
+
+        let powers: Vec<f64> = tp
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Cut { power, .. } if *power > 0.0 => Some(*power),
+                _ => None,
+            })
+            .collect();
+
+        // Layer max power is 0.8, so black burns at 0.8 and mid-grey near 0.4.
+        let max = powers.iter().copied().fold(0.0f64, f64::max);
+        assert!((max - 0.8).abs() < 0.02, "max power {max}");
+        assert!(
+            powers.iter().any(|p| (*p - 0.4).abs() < 0.05),
+            "expected a mid-power run, got {powers:?}"
+        );
+    }
+
+    #[test]
+    fn image_shapes_are_not_cut_as_rectangles() {
+        // An image's world path is its placement rectangle. Treating that as a
+        // contour would burn a box around the picture.
+        let mut doc = image_doc(8, 8, vec![0; 64], 8.0);
+        doc.layer_mut(0).expect("layer 0").settings.mode = LayerMode::Line;
+
+        assert_eq!(
+            generate(&doc, &GenerateOptions::default()),
+            Err(ToolpathError::NothingToCut),
+            "an image on a Line layer has no outline to cut"
+        );
+    }
+
+    /// Total energy: power integrated over distance.
+    ///
+    /// Cut *distance* is the wrong measure for raster work — a light grey and a
+    /// near-black both sweep the full width of the image, just at different
+    /// power. Energy is what actually changes when a tonal adjustment lands.
+    fn burn_energy(tp: &Toolpath) -> f64 {
+        let mut head = Point::new(0.0, 0.0);
+        let mut energy = 0.0;
+        for op in &tp.ops {
+            if let Some(to) = op.end_point() {
+                if let Op::Cut { power, .. } = op {
+                    energy += (to - head).hypot() * power;
+                }
+                head = to;
+            }
+        }
+        energy
+    }
+
+    #[test]
+    fn image_adjustments_change_the_output() {
+        // A near-white image barely burns. Inverting it should burn hard.
+        let mut doc = image_doc(16, 16, vec![240; 256], 16.0);
+        let before = burn_energy(&generate(&doc, &GenerateOptions::default()).expect("generates"));
+
+        let id = doc.order[0];
+        doc.get_mut(id)
+            .expect("shape")
+            .adjustments_mut()
+            .expect("is image")
+            .invert = true;
+
+        let after = burn_energy(&generate(&doc, &GenerateOptions::default()).expect("generates"));
+        assert!(
+            after > before * 5.0,
+            "invert did not reach the generator: {before} -> {after}"
+        );
+    }
+
+    #[test]
+    fn dither_mode_reaches_the_generator() {
+        // Grayscale modulates power continuously; a dither emits only full-on
+        // runs. Same picture, distinctly different output.
+        let mut doc = image_doc(32, 32, vec![128; 1024], 32.0);
+        doc.layer_mut(0).expect("layer 0").settings.dither = hburn_doc::DitherMode::Grayscale;
+        let smooth = generate(&doc, &GenerateOptions::default()).expect("generates");
+
+        doc.layer_mut(0).expect("layer 0").settings.dither = hburn_doc::DitherMode::FloydSteinberg;
+        let dithered = generate(&doc, &GenerateOptions::default()).expect("generates");
+
+        let smooth_powers: Vec<f64> = smooth
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Cut { power, .. } if *power > 0.0 => Some(*power),
+                _ => None,
+            })
+            .collect();
+
+        // Grayscale on a flat mid tone gives one power level across the board.
+        assert!(
+            smooth_powers
+                .iter()
+                .all(|p| (p - smooth_powers[0]).abs() < 1e-9),
+            "grayscale should be uniform on a flat tone"
+        );
+        // The dither breaks it into many separate on/off runs instead.
+        assert!(
+            dithered.ops.len() > smooth.ops.len() * 2,
+            "dither produced {} ops vs {} — expected far more runs",
+            dithered.ops.len(),
+            smooth.ops.len()
+        );
+    }
+
+    #[test]
+    fn raster_output_stays_within_serial_bandwidth() {
+        // The constraint that decides whether raster engraving is usable at
+        // all. A 50mm photo at 0.1mm is 500 rows; one G-code move per sample
+        // would be 250,000 moves, which 115200 baud cannot feed fast enough to
+        // keep the planner busy — the head stutters and marks the work.
+        let size = 256u32;
+        let mut pixels = Vec::with_capacity((size * size) as usize);
+        for y in 0..size {
+            for x in 0..size {
+                // A smooth 2D gradient: the worst case for run-length merging.
+                #[allow(clippy::cast_possible_truncation)]
+                pixels.push(((x + y) * 255 / (size * 2 - 2)) as u8);
+            }
+        }
+
+        let mut doc = image_doc(size, size, pixels, 50.0);
+        {
+            let s = &mut doc.layer_mut(0).expect("layer 0").settings;
+            s.interval = 0.1;
+            s.bidirectional = true;
+        }
+
+        let tp = generate(&doc, &GenerateOptions::default()).expect("generates");
+        let cuts = tp.ops.iter().filter(|op| op.is_cut()).count();
+        let naive = 500 * 500;
+
+        assert!(
+            cuts * 5 < naive,
+            "{cuts} cut moves against {naive} samples — merging is not working"
+        );
     }
 
     #[test]

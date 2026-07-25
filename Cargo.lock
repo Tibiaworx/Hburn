@@ -1407,6 +1407,8 @@ version = "0.1.0"
 dependencies = [
  "hburn-doc",
  "hburn-geom",
+ "hburn-raster",
+ "image",
  "log",
  "thiserror 2.0.19",
  "usvg",
@@ -1456,6 +1458,7 @@ version = "0.1.0"
 dependencies = [
  "hburn-doc",
  "hburn-geom",
+ "hburn-raster",
  "log",
  "serde",
  "thiserror 2.0.19",

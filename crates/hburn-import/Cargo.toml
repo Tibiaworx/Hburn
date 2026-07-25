@@ -10,5 +10,7 @@ description = "SVG, DXF, raster and LightBurn project import for Hburn"
 hburn-geom.workspace = true
 hburn-doc.workspace = true
 usvg.workspace = true
+image.workspace = true
+hburn-raster.workspace = true
 thiserror.workspace = true
 log.workspace = true

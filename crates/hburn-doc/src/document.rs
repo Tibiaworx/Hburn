@@ -1,5 +1,6 @@
 //! The document: shapes, layers, and the operations over them.
 
+use crate::image::ImageData;
 use crate::layer::{Layer, default_layers};
 use hburn_geom::{Affine, BezPath, Point, Rect, Shape as _};
 use serde::{Deserialize, Serialize};
@@ -15,14 +16,60 @@ new_key_type! {
     pub struct ShapeId;
 }
 
+new_key_type! {
+    /// Stable handle to an image's pixels.
+    pub struct ImageId;
+}
+
 /// What a shape actually is.
 ///
-/// Text and images will join this in M2/M6 and stay *live* — an image keeps its
-/// source pixels and adjustment parameters, lowering to scan lines only at
-/// toolpath time, so the user can retune contrast without reimporting.
+/// Images stay *live*: the source pixels and the adjustment parameters are held
+/// separately and only combined at toolpath time, so contrast, dither mode and
+/// inversion stay re-tunable without reimporting. Text joins this in M6 on the
+/// same principle.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Geometry {
     Path(BezPath),
+    Image {
+        /// Reference into [`Document::images`].
+        ///
+        /// Pixels live once in the document rather than inside each shape, so
+        /// duplicating an image costs a handle instead of another copy of a
+        /// multi-megabyte buffer — in memory and in the saved project.
+        image: ImageId,
+        /// Tonal adjustments, applied before dithering. Per-shape, so two
+        /// copies of one photo can be tuned differently.
+        adjustments: ImageAdjustments,
+    },
+}
+
+/// Tonal adjustments for an image.
+///
+/// Mirrors `hburn_raster::Adjustments`. Duplicated rather than shared because
+/// `hburn-raster` depends on this crate, not the other way round — and
+/// inverting that just to share four numbers would drag image decoding into the
+/// document model.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ImageAdjustments {
+    /// `-1.0..=1.0`, added to normalized brightness.
+    pub brightness: f32,
+    /// `-1.0..=1.0`. Positive pushes tones away from mid-grey.
+    pub contrast: f32,
+    /// `0.1..=5.0`. Below 1 darkens midtones, above 1 lightens them.
+    pub gamma: f32,
+    /// Swap black and white.
+    pub invert: bool,
+}
+
+impl Default for ImageAdjustments {
+    fn default() -> Self {
+        Self {
+            brightness: 0.0,
+            contrast: 0.0,
+            gamma: 1.0,
+            invert: false,
+        }
+    }
 }
 
 /// One object in the document.
@@ -66,12 +113,82 @@ impl Shape {
         self
     }
 
+    /// An image shape placed to fill `area`, with default adjustments.
+    ///
+    /// Prefer [`Document::add_image`], which registers the pixels and wires up
+    /// the handle in one step.
+    #[must_use]
+    pub fn image(image: ImageId, area: Rect) -> Self {
+        // Geometry is the unit square, positioned by the transform, so resizing
+        // never touches the pixel data.
+        let transform = Affine::translate((area.x0, area.y0))
+            * Affine::scale_non_uniform(area.width(), area.height());
+        Self {
+            geometry: Geometry::Image {
+                image,
+                adjustments: ImageAdjustments::default(),
+            },
+            transform,
+            layer: 0,
+            name: String::new(),
+            visible: true,
+            locked: false,
+        }
+    }
+
+    /// The image this shape references, if it is an image.
+    #[must_use]
+    pub fn image_id(&self) -> Option<ImageId> {
+        match self.geometry {
+            Geometry::Image { image, .. } => Some(image),
+            Geometry::Path(_) => None,
+        }
+    }
+
+    /// This shape's image adjustments, if it is an image.
+    #[must_use]
+    pub fn adjustments(&self) -> Option<ImageAdjustments> {
+        match self.geometry {
+            Geometry::Image { adjustments, .. } => Some(adjustments),
+            Geometry::Path(_) => None,
+        }
+    }
+
+    /// Mutable access to this shape's image adjustments.
+    pub fn adjustments_mut(&mut self) -> Option<&mut ImageAdjustments> {
+        match &mut self.geometry {
+            Geometry::Image { adjustments, .. } => Some(adjustments),
+            Geometry::Path(_) => None,
+        }
+    }
+
+    /// Whether this shape is an image.
+    #[must_use]
+    pub fn is_image(&self) -> bool {
+        matches!(self.geometry, Geometry::Image { .. })
+    }
+
     /// Geometry with the shape's transform applied.
+    ///
+    /// For an image this is its placement rectangle as a path, which is what
+    /// the canvas outlines and what bounds calculations use.
     #[must_use]
     pub fn world_path(&self) -> BezPath {
         match &self.geometry {
             Geometry::Path(p) => self.transform * p.clone(),
+            Geometry::Image { .. } => self.transform * unit_square(),
         }
+    }
+
+    /// World-space rectangle an image occupies.
+    ///
+    /// `None` for non-image shapes. Rotation is not supported for images yet,
+    /// so this is the axis-aligned bound of the transformed unit square.
+    #[must_use]
+    pub fn image_area(&self) -> Option<Rect> {
+        self.is_image()
+            .then(|| self.transform * unit_square())
+            .map(|p| p.bounding_box())
     }
 
     /// Bounding box in world space.
@@ -84,6 +201,11 @@ impl Shape {
         let path = self.world_path();
         (!path.is_empty()).then(|| path.bounding_box())
     }
+}
+
+/// The 0..1 square that image placement transforms operate on.
+fn unit_square() -> BezPath {
+    Rect::new(0.0, 0.0, 1.0, 1.0).to_path(1e-9)
 }
 
 /// Document-level metadata.
@@ -112,6 +234,9 @@ pub struct Document {
     /// Format version, so an old file can be migrated rather than misread.
     pub version: u32,
     pub shapes: SlotMap<ShapeId, Shape>,
+    /// Image pixels, stored once and referenced by shapes.
+    #[serde(default)]
+    pub images: SlotMap<ImageId, ImageData>,
     /// Draw and default cut order. `SlotMap` iteration order is unspecified, so
     /// anything user-visible must be ordered through this.
     pub order: Vec<ShapeId>,
@@ -133,11 +258,40 @@ impl Default for Document {
 /// concerned. What matters is the same shapes in the same order.
 impl PartialEq for Document {
     fn eq(&self, other: &Self) -> bool {
-        self.version == other.version
+        if !(self.version == other.version
             && self.meta == other.meta
             && self.layers == other.layers
             && self.order.len() == other.order.len()
-            && self.iter().zip(other.iter()).all(|((_, a), (_, b))| a == b)
+            && self.images.len() == other.images.len())
+        {
+            return false;
+        }
+
+        // Image handles differ across a save/load round trip even when the
+        // documents are identical to the user, so resolve them to pixels.
+        self.iter()
+            .zip(other.iter())
+            .all(|((_, a), (_, b))| match (&a.geometry, &b.geometry) {
+                (
+                    Geometry::Image {
+                        image: ia,
+                        adjustments: adj_a,
+                    },
+                    Geometry::Image {
+                        image: ib,
+                        adjustments: adj_b,
+                    },
+                ) => {
+                    adj_a == adj_b
+                        && a.transform == b.transform
+                        && a.layer == b.layer
+                        && a.name == b.name
+                        && a.visible == b.visible
+                        && a.locked == b.locked
+                        && self.images.get(*ia) == other.images.get(*ib)
+                }
+                _ => a == b,
+            })
     }
 }
 
@@ -147,10 +301,34 @@ impl Document {
         Self {
             version: SCHEMA_VERSION,
             shapes: SlotMap::with_key(),
+            images: SlotMap::with_key(),
             order: Vec::new(),
             layers: default_layers(),
             meta: DocumentMeta::default(),
         }
+    }
+
+    /// Register image pixels and add a shape placing them at `area`.
+    pub fn add_image(&mut self, data: ImageData, area: Rect) -> ShapeId {
+        let name = data.source_name.clone();
+        let image = self.images.insert(data);
+        self.add(Shape::image(image, area).with_name(name))
+    }
+
+    /// Pixels for an image handle.
+    #[must_use]
+    pub fn image(&self, id: ImageId) -> Option<&ImageData> {
+        self.images.get(id)
+    }
+
+    /// Drop image data no shape references any more.
+    ///
+    /// Deleting an image shape leaves its pixels behind, which would otherwise
+    /// accumulate in the project file across a session of importing and undoing.
+    pub fn prune_images(&mut self) {
+        let live: std::collections::HashSet<ImageId> =
+            self.shapes.values().filter_map(Shape::image_id).collect();
+        self.images.retain(|id, _| live.contains(&id));
     }
 
     /// Insert a shape, appending it to the draw order.
@@ -390,6 +568,137 @@ mod tests {
 
         let b = doc.bounds().expect("has bounds");
         assert!(b.x0.abs() < 1e-9 && b.y0.abs() < 1e-9, "got {b:?}");
+    }
+
+    fn tiny_image() -> ImageData {
+        // A 4x2 gradient.
+        ImageData::new(
+            4,
+            2,
+            vec![0, 85, 170, 255, 255, 170, 85, 0],
+            "test.png".into(),
+        )
+        .expect("valid")
+    }
+
+    #[test]
+    fn images_are_stored_once_and_referenced() {
+        let mut doc = Document::new();
+        let id = doc.add_image(tiny_image(), GRect::new(0.0, 0.0, 40.0, 20.0));
+
+        let shape = doc.get(id).expect("shape");
+        assert!(shape.is_image());
+        assert_eq!(shape.name, "test.png");
+        assert_eq!(doc.images.len(), 1);
+
+        let image_id = shape.image_id().expect("has image");
+        assert_eq!(doc.image(image_id).expect("pixels").width, 4);
+    }
+
+    #[test]
+    fn duplicating_an_image_shape_shares_the_pixels() {
+        // The reason images live in the document rather than in the shape: a
+        // copy must cost a handle, not another multi-megabyte buffer.
+        let mut doc = Document::new();
+        let first = doc.add_image(tiny_image(), GRect::new(0.0, 0.0, 40.0, 20.0));
+        let copy = doc.get(first).expect("shape").clone();
+        doc.add(copy);
+
+        assert_eq!(doc.len(), 2);
+        assert_eq!(doc.images.len(), 1, "pixels were duplicated");
+    }
+
+    #[test]
+    fn image_placement_comes_from_the_transform() {
+        let mut doc = Document::new();
+        let id = doc.add_image(tiny_image(), GRect::new(10.0, 5.0, 50.0, 25.0));
+
+        let area = doc.get(id).expect("shape").image_area().expect("is image");
+        assert!(
+            (area.x0 - 10.0).abs() < 1e-9 && (area.y0 - 5.0).abs() < 1e-9,
+            "{area:?}"
+        );
+        assert!((area.width() - 40.0).abs() < 1e-9, "{area:?}");
+        assert!((area.height() - 20.0).abs() < 1e-9, "{area:?}");
+    }
+
+    #[test]
+    fn image_shapes_contribute_to_document_bounds() {
+        let mut doc = Document::new();
+        doc.add_image(tiny_image(), GRect::new(100.0, 100.0, 200.0, 150.0));
+        let b = doc.bounds().expect("has bounds");
+        assert!((b.x1 - 200.0).abs() < 1e-9, "{b:?}");
+    }
+
+    #[test]
+    fn adjustments_are_per_shape_not_per_image() {
+        // Two copies of one photo must be tunable independently.
+        let mut doc = Document::new();
+        let first = doc.add_image(tiny_image(), GRect::new(0.0, 0.0, 40.0, 20.0));
+        let copy = doc.get(first).expect("shape").clone();
+        let second = doc.add(copy);
+
+        doc.get_mut(first)
+            .expect("shape")
+            .adjustments_mut()
+            .expect("is image")
+            .invert = true;
+
+        assert!(
+            doc.get(first)
+                .expect("shape")
+                .adjustments()
+                .expect("image")
+                .invert
+        );
+        assert!(
+            !doc.get(second)
+                .expect("shape")
+                .adjustments()
+                .expect("image")
+                .invert
+        );
+    }
+
+    #[test]
+    fn pruning_drops_pixels_nothing_references() {
+        let mut doc = Document::new();
+        let id = doc.add_image(tiny_image(), GRect::new(0.0, 0.0, 40.0, 20.0));
+        assert_eq!(doc.images.len(), 1);
+
+        doc.remove(id);
+        doc.prune_images();
+        assert_eq!(doc.images.len(), 0, "orphaned pixels were retained");
+    }
+
+    #[test]
+    fn pruning_keeps_pixels_that_are_still_used() {
+        let mut doc = Document::new();
+        let first = doc.add_image(tiny_image(), GRect::new(0.0, 0.0, 40.0, 20.0));
+        let copy = doc.get(first).expect("shape").clone();
+        doc.add(copy);
+
+        doc.remove(first);
+        doc.prune_images();
+        assert_eq!(doc.images.len(), 1, "still referenced by the copy");
+    }
+
+    #[test]
+    fn a_document_with_an_image_round_trips_through_json() {
+        let mut doc = Document::new();
+        doc.add_image(tiny_image(), GRect::new(10.0, 10.0, 50.0, 30.0));
+        doc.layer_mut(0).expect("layer 0").output = true;
+
+        let json = doc.to_json().expect("serializes");
+        let back = Document::from_json(&json).expect("deserializes");
+
+        assert_eq!(doc, back);
+        let id = back.order[0];
+        let image_id = back.get(id).expect("shape").image_id().expect("is image");
+        assert_eq!(
+            back.image(image_id).expect("pixels").pixels,
+            tiny_image().pixels
+        );
     }
 
     #[test]

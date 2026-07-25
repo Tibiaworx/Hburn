@@ -55,6 +55,7 @@ pub struct HburnApp {
     status: Option<MachineStatus>,
     unit: Unit,
     svg_options: SvgOptions,
+    raster_options: hburn_import::RasterOptions,
     needs_fit: bool,
 }
 
@@ -110,6 +111,7 @@ impl HburnApp {
             status: None,
             unit: Unit::Millimeters,
             svg_options: SvgOptions::default(),
+            raster_options: hburn_import::RasterOptions::default(),
             needs_fit: true,
         }
     }
@@ -153,7 +155,7 @@ impl HburnApp {
     }
 
     fn import_path(&mut self, path: &std::path::Path) {
-        match hburn_import::import_file(path, &self.svg_options) {
+        match hburn_import::import_file(path, &self.svg_options, &self.raster_options) {
             Ok(mut doc) => {
                 // Preserve the bed size the user is working with; only the
                 // artwork comes from the file.

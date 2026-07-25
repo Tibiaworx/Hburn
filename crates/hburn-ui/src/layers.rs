@@ -1,6 +1,6 @@
 //! The Cuts & Layers panel: which layers burn, and how.
 
-use hburn_doc::{Document, LayerMode};
+use hburn_doc::{DitherMode, Document, LayerMode};
 
 /// Layer modes offered in the dropdown, in LightBurn's order.
 const MODES: [LayerMode; 5] = [
@@ -102,9 +102,84 @@ impl LayersPanel {
 
         if self.selected == Some(index) && !is_tool {
             changed |= Self::settings_editor(ui, doc, index);
+            changed |= Self::image_editor(ui, doc, index);
         }
 
         ui.separator();
+        changed
+    }
+
+    /// Per-image tonal adjustments for the images on this layer.
+    ///
+    /// These live on the *shape*, not the layer, so two copies of one photo can
+    /// be tuned differently.
+    fn image_editor(ui: &mut egui::Ui, doc: &mut Document, index: u8) -> bool {
+        let image_ids: Vec<hburn_doc::ShapeId> = doc
+            .iter()
+            .filter(|(_, s)| s.layer == index && s.is_image())
+            .map(|(id, _)| id)
+            .collect();
+
+        if image_ids.is_empty() {
+            return false;
+        }
+
+        let mut changed = false;
+        for id in image_ids {
+            let Some(shape) = doc.get_mut(id) else {
+                continue;
+            };
+            let name = if shape.name.is_empty() {
+                "image".to_string()
+            } else {
+                shape.name.clone()
+            };
+            let Some(adjustments) = shape.adjustments_mut() else {
+                continue;
+            };
+
+            ui.separator();
+            ui.weak(name);
+
+            egui::Grid::new(("hburn-image-adjust", id))
+                .num_columns(2)
+                .spacing([8.0, 4.0])
+                .show(ui, |ui| {
+                    ui.label("Brightness");
+                    changed |= ui
+                        .add(egui::Slider::new(&mut adjustments.brightness, -1.0..=1.0))
+                        .changed();
+                    ui.end_row();
+
+                    ui.label("Contrast");
+                    changed |= ui
+                        .add(egui::Slider::new(&mut adjustments.contrast, -0.99..=0.99))
+                        .changed();
+                    ui.end_row();
+
+                    ui.label("Gamma");
+                    changed |= ui
+                        .add(egui::Slider::new(&mut adjustments.gamma, 0.1..=5.0).logarithmic(true))
+                        .changed();
+                    ui.end_row();
+
+                    ui.label("Invert");
+                    changed |= ui
+                        .checkbox(&mut adjustments.invert, "")
+                        .on_hover_text(
+                            "Engraving usually removes material to leave a light mark on \
+                             a dark surface, so a photo often needs inverting to look right.",
+                        )
+                        .changed();
+                    ui.end_row();
+                });
+
+            if ui.button("Reset adjustments").clicked() {
+                *adjustments = hburn_doc::ImageAdjustments::default();
+                changed = true;
+            }
+        }
+
         changed
     }
 
@@ -169,6 +244,109 @@ impl LayersPanel {
                     .changed();
                 ui.end_row();
 
+                if s.mode.is_scanned() {
+                    ui.label("Interval");
+                    ui.horizontal(|ui| {
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut s.interval)
+                                    .range(0.005..=5.0)
+                                    .speed(0.005)
+                                    .max_decimals(3)
+                                    .suffix(" mm"),
+                            )
+                            .changed();
+                        // Engraving resolution is usually quoted as LPI, so
+                        // show both rather than making the user convert.
+                        let mut lpi = s.lines_per_inch();
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut lpi)
+                                    .range(5.0..=5080.0)
+                                    .speed(5.0)
+                                    .max_decimals(0)
+                                    .suffix(" LPI"),
+                            )
+                            .changed()
+                        {
+                            s.set_lines_per_inch(lpi);
+                            changed = true;
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label("Overscan");
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut s.overscan)
+                                .range(0.0..=25.0)
+                                .speed(0.1)
+                                .suffix(" mm"),
+                        )
+                        .on_hover_text(
+                            "Extra travel at each end of a scan line, run with the laser \
+                             off so the head is already at speed when it reaches the \
+                             material. Without it the slow-moving head over-burns both \
+                             edges and leaves dark bands down the sides.",
+                        )
+                        .changed();
+                    ui.end_row();
+
+                    ui.label("Bidirectional");
+                    changed |= ui
+                        .checkbox(&mut s.bidirectional, "")
+                        .on_hover_text(
+                            "Burn on the return sweep too. Roughly halves the time; any \
+                             backlash in the machine shows up as a comb pattern.",
+                        )
+                        .changed();
+                    ui.end_row();
+                }
+
+                if matches!(s.mode, LayerMode::Fill | LayerMode::FillAndLine) {
+                    ui.label("Fill angle");
+                    let mut degrees = s.fill_angle.to_degrees();
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut degrees)
+                                .range(-180.0..=180.0)
+                                .speed(1.0)
+                                .suffix("°"),
+                        )
+                        .changed()
+                    {
+                        s.fill_angle = degrees.to_radians();
+                        changed = true;
+                    }
+                    ui.end_row();
+
+                    ui.label("Cross-hatch");
+                    changed |= ui
+                        .checkbox(&mut s.cross_hatch, "")
+                        .on_hover_text("Second pass rotated 90°, for more even coverage")
+                        .changed();
+                    ui.end_row();
+                }
+
+                if s.mode == LayerMode::Image {
+                    ui.label("Dither");
+                    egui::ComboBox::from_id_salt(("hburn-dither", index))
+                        .selected_text(s.dither.label())
+                        .show_ui(ui, |ui| {
+                            for mode in DitherMode::all() {
+                                if ui
+                                    .selectable_label(s.dither == mode, mode.label())
+                                    .on_hover_text(dither_hint(mode))
+                                    .clicked()
+                                {
+                                    s.dither = mode;
+                                    changed = true;
+                                }
+                            }
+                        });
+                    ui.end_row();
+                }
+
                 ui.label("Air assist");
                 changed |= ui.checkbox(&mut s.air_assist, "").changed();
                 ui.end_row();
@@ -193,6 +371,25 @@ impl LayersPanel {
         }
 
         changed
+    }
+}
+
+/// What each dither mode is good for, in one line.
+fn dither_hint(mode: DitherMode) -> &'static str {
+    match mode {
+        DitherMode::Grayscale => {
+            "Modulate power continuously. Best on materials with real tonal range \
+             — anodised aluminium, painted steel, slate."
+        }
+        DitherMode::Threshold => "Hard cut at 50%. Line art and logos.",
+        DitherMode::Ordered => "Regular crosshatch texture. Fast and predictable.",
+        DitherMode::FloydSteinberg => "The usual choice for photographs.",
+        DitherMode::Jarvis => "Smoother gradients than Floyd-Steinberg, softer detail.",
+        DitherMode::Stucki => "Similar reach to Jarvis with more contrast.",
+        DitherMode::Atkinson => {
+            "Higher contrast, cleaner whites. Suits engraving, where a faint \
+             isolated dot would not mark the material anyway."
+        }
     }
 }
 
