@@ -1,0 +1,15 @@
+[package]
+name = "hburn-geom"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "2D geometry primitives, path flattening, offsetting and boolean operations for Hburn"
+
+[dependencies]
+kurbo.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+approx = "0.5"

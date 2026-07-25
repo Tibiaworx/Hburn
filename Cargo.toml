@@ -1,0 +1,81 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/BIG/Hburn"
+authors = ["Hburn contributors"]
+
+[workspace.dependencies]
+# --- internal ---
+hburn-geom = { path = "crates/hburn-geom" }
+hburn-doc = { path = "crates/hburn-doc" }
+hburn-import = { path = "crates/hburn-import" }
+hburn-raster = { path = "crates/hburn-raster" }
+hburn-toolpath = { path = "crates/hburn-toolpath" }
+hburn-post = { path = "crates/hburn-post" }
+hburn-device = { path = "crates/hburn-device" }
+hburn-render = { path = "crates/hburn-render" }
+hburn-ui = { path = "crates/hburn-ui" }
+
+# --- gui ---
+# NOTE: wgpu is pinned to 29 because eframe 0.35 / egui-wgpu 0.35 depend on wgpu ^29.
+# Using wgpu 30 here would link two incompatible copies of wgpu and the custom
+# egui_wgpu::CallbackTrait render pass would fail to typecheck. Bump both together.
+eframe = { version = "0.35", default-features = false, features = [
+    "wgpu",
+    "default_fonts",
+    "persistence",
+] }
+egui = "0.35"
+egui-wgpu = "0.35"
+egui_dock = "0.20"
+wgpu = "29"
+bytemuck = { version = "1.25", features = ["derive"] }
+rfd = "0.17"
+
+# --- geometry ---
+kurbo = { version = "0.13", features = ["serde"] }
+lyon = "1.0"
+cavalier_contours = "0.7"
+i_overlay = "7.0"
+rstar = "0.13"
+
+# --- import / export ---
+usvg = "0.47"
+dxf = "0.6"
+image = "0.25"
+vtracer = "0.6"
+quick-xml = "0.41"
+cosmic-text = "0.19"
+ttf-parser = "0.25"
+
+# --- device ---
+serialport = "4.9"
+
+# --- infrastructure ---
+slotmap = { version = "1.1", features = ["serde"] }
+crossbeam-channel = "0.5"
+rayon = "1.12"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+anyhow = "1.0"
+log = "0.4"
+env_logger = "0.11"
+
+[profile.dev]
+opt-level = 1
+
+# Geometry, tessellation and image work is unusably slow in a debug build.
+# Optimize dependencies even in dev so the canvas stays interactive.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

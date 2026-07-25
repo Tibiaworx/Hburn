@@ -1,0 +1,21 @@
+[package]
+name = "hburn-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "egui front-end for Hburn: panels, tools and viewport interaction"
+
+[dependencies]
+hburn-geom.workspace = true
+hburn-doc.workspace = true
+hburn-device.workspace = true
+hburn-render.workspace = true
+eframe.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+egui_dock.workspace = true
+wgpu.workspace = true
+crossbeam-channel.workspace = true
+serde.workspace = true
+log.workspace = true

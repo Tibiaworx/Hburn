@@ -1,0 +1,19 @@
+[package]
+name = "hburn-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Hburn desktop application entry point"
+
+[[bin]]
+name = "hburn"
+path = "src/main.rs"
+
+[dependencies]
+hburn-ui.workspace = true
+eframe.workspace = true
+egui.workspace = true
+anyhow.workspace = true
+env_logger.workspace = true
+log.workspace = true

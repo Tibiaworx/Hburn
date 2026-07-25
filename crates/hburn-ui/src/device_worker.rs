@@ -1,0 +1,506 @@
+//! The device thread.
+//!
+//! The transport is owned by a dedicated thread and never touched from the UI.
+//! This is not tidiness â€” it is the difference between a smooth job and a
+//! ruined workpiece. egui redraws on demand and can stall for tens of
+//! milliseconds behind a font atlas rebuild or a file dialog; a laser mid-cut
+//! cannot wait for that. Keeping the transport on its own thread means status
+//! polling and real-time control stay on schedule no matter what the UI is
+//! doing.
+//!
+//! Communication is over `crossbeam-channel`. Neither side ever blocks on the
+//! other.
+
+use crossbeam_channel::{Receiver, Sender, TryRecvError};
+use hburn_device::{
+    Dialect, Grbl11, MachineState, MachineStatus, MockTransport, Response, SerialTransport,
+    Transport,
+};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// Requests from the UI to the device thread.
+#[derive(Debug, Clone)]
+pub enum DeviceCommand {
+    /// Open a serial port.
+    Connect { port: String, baud: u32 },
+    /// Attach the in-process GRBL emulator. Lets the whole UI be exercised
+    /// with no hardware present.
+    ConnectMock,
+    /// Close the transport.
+    Disconnect,
+    /// Queue a G-code line. A newline is appended if absent.
+    Send(String),
+    /// Write a real-time byte immediately, ahead of anything queued.
+    Realtime(u8),
+}
+
+/// Notifications from the device thread to the UI.
+#[derive(Debug, Clone)]
+pub enum DeviceEvent {
+    Connected(String),
+    Disconnected,
+    /// A line was written to the machine.
+    Sent(String),
+    /// A line was received, with its raw text preserved for the console.
+    Received {
+        raw: String,
+        response: Response,
+    },
+    /// A decoded status report.
+    Status(Box<MachineStatus>),
+    /// Something went wrong; the transport may have been dropped.
+    Error(String),
+}
+
+/// How often to ask the machine where it is.
+///
+/// 5 Hz is the documented ceiling for classic GRBL â€” polling harder floods the
+/// serial link and starves the motion planner of the very G-code it is trying
+/// to report progress on.
+const STATUS_POLL_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Idle sleep between transport reads, keeping the thread off a busy-spin while
+/// staying responsive to control bytes.
+const IDLE_SLEEP: Duration = Duration::from_millis(2);
+
+/// Called by the device thread whenever it produces an event, to wake a
+/// reactive UI that would otherwise never notice.
+pub type Waker = Box<dyn Fn() + Send>;
+
+/// Handle to the device thread. Dropping it shuts the thread down.
+pub struct DeviceHandle {
+    commands: Sender<DeviceCommand>,
+    events: Receiver<DeviceEvent>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl DeviceHandle {
+    /// Spawn the device thread with no wake callback.
+    ///
+    /// Only appropriate when the caller polls on its own schedule â€” tests, or
+    /// a headless job runner. A reactive UI must use
+    /// [`DeviceHandle::spawn_with_waker`].
+    #[must_use]
+    pub fn spawn() -> Self {
+        Self::spawn_with_waker(|| {})
+    }
+
+    /// Spawn the device thread, calling `waker` after every event it emits.
+    ///
+    /// This is not an optimization â€” it is required for correctness with a
+    /// reactive UI. egui only runs a frame when something asks it to. Without a
+    /// waker the sequence deadlocks: the user clicks Connect, egui goes idle,
+    /// the device thread emits `Connected` into the channel, and nothing ever
+    /// reads it because no further frame is scheduled. The UI cannot start
+    /// polling because it does not know it is connected, and it cannot learn it
+    /// is connected because it is not polling.
+    #[must_use]
+    pub fn spawn_with_waker(waker: impl Fn() + Send + 'static) -> Self {
+        let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
+        let (evt_tx, evt_rx) = crossbeam_channel::unbounded();
+        let waker: Waker = Box::new(waker);
+        let thread = std::thread::Builder::new()
+            .name("hburn-device".into())
+            .spawn(move || run(&cmd_rx, &evt_tx, &waker))
+            .expect("failed to spawn device thread");
+
+        Self {
+            commands: cmd_tx,
+            events: evt_rx,
+            thread: Some(thread),
+        }
+    }
+
+    /// Send a command. Fails silently if the thread has gone away â€” the UI
+    /// learns about that from the event stream instead.
+    pub fn send(&self, cmd: DeviceCommand) {
+        if self.commands.send(cmd).is_err() {
+            log::error!("device thread is gone; command dropped");
+        }
+    }
+
+    /// Drain pending events. Never blocks.
+    pub fn poll(&self) -> Vec<DeviceEvent> {
+        self.events.try_iter().collect()
+    }
+}
+
+impl Drop for DeviceHandle {
+    fn drop(&mut self) {
+        // Closing the command channel is the shutdown signal.
+        let (dead, _) = crossbeam_channel::bounded(0);
+        drop(std::mem::replace(&mut self.commands, dead));
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Event channel paired with the wake callback.
+///
+/// Every emission goes through here so that waking the UI cannot be forgotten
+/// at an individual call site â€” which is exactly the bug this type exists to
+/// prevent.
+struct EventSink<'a> {
+    tx: &'a Sender<DeviceEvent>,
+    waker: &'a Waker,
+}
+
+impl EventSink<'_> {
+    fn emit(&self, event: DeviceEvent) {
+        if self.tx.send(event).is_ok() {
+            (self.waker)();
+        }
+    }
+}
+
+/// State owned exclusively by the device thread.
+struct Worker {
+    transport: Option<Box<dyn Transport>>,
+    dialect: Grbl11,
+    /// Bytes received but not yet terminated by a newline.
+    partial: Vec<u8>,
+    last_poll: Instant,
+    state: MachineState,
+}
+
+fn run(commands: &Receiver<DeviceCommand>, tx: &Sender<DeviceEvent>, waker: &Waker) {
+    let events = &EventSink { tx, waker };
+    let mut worker = Worker {
+        transport: None,
+        dialect: Grbl11,
+        partial: Vec::new(),
+        last_poll: Instant::now(),
+        state: MachineState::Disconnected,
+    };
+
+    loop {
+        // 1. Drain every pending command before touching the wire, so a stop
+        //    request issued this frame is acted on this iteration.
+        loop {
+            match commands.try_recv() {
+                Ok(cmd) => {
+                    if !worker.handle_command(cmd, events) {
+                        return;
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                // UI dropped the handle: shut down.
+                Err(TryRecvError::Disconnected) => return,
+            }
+        }
+
+        // 2. Service the transport.
+        let did_work = worker.pump(events);
+
+        // 3. Poll for status on schedule.
+        if worker.transport.is_some() && worker.last_poll.elapsed() >= STATUS_POLL_INTERVAL {
+            worker.last_poll = Instant::now();
+            let byte = worker.dialect.status_query_byte();
+            worker.write_raw(&[byte], events);
+        }
+
+        if !did_work {
+            std::thread::sleep(IDLE_SLEEP);
+        }
+    }
+}
+
+impl Worker {
+    /// Returns `false` to request thread shutdown.
+    fn handle_command(&mut self, cmd: DeviceCommand, events: &EventSink<'_>) -> bool {
+        match cmd {
+            DeviceCommand::Connect { port, baud } => match SerialTransport::open(&port, baud) {
+                Ok(t) => self.attach(Box::new(t), events),
+                Err(e) => {
+                    events.emit(DeviceEvent::Error(format!("could not open {port}: {e}")));
+                }
+            },
+            DeviceCommand::ConnectMock => self.attach(Box::new(MockTransport::new()), events),
+            DeviceCommand::Disconnect => {
+                self.transport = None;
+                self.partial.clear();
+                self.state = MachineState::Disconnected;
+                events.emit(DeviceEvent::Disconnected);
+            }
+            DeviceCommand::Send(line) => {
+                let mut line = line.trim_end().to_string();
+                let echo = line.clone();
+                line.push('\n');
+                if self.write_raw(line.as_bytes(), events) {
+                    events.emit(DeviceEvent::Sent(echo));
+                }
+            }
+            // Real-time bytes deliberately skip any queueing: a feed hold that
+            // waits its turn behind buffered motion is not a feed hold.
+            DeviceCommand::Realtime(byte) => {
+                self.write_raw(&[byte], events);
+            }
+        }
+        true
+    }
+
+    fn attach(&mut self, transport: Box<dyn Transport>, events: &EventSink<'_>) {
+        let description = transport.description();
+        self.transport = Some(transport);
+        self.partial.clear();
+        self.state = MachineState::Connecting;
+        self.last_poll = Instant::now();
+        events.emit(DeviceEvent::Connected(description));
+    }
+
+    /// Write bytes, reporting and dropping the transport on failure.
+    fn write_raw(&mut self, bytes: &[u8], events: &EventSink<'_>) -> bool {
+        let Some(transport) = self.transport.as_mut() else {
+            events.emit(DeviceEvent::Error("not connected".into()));
+            return false;
+        };
+        match transport.write(bytes) {
+            Ok(()) => true,
+            Err(e) => {
+                events.emit(DeviceEvent::Error(format!("write failed: {e}")));
+                self.transport = None;
+                self.state = MachineState::Disconnected;
+                events.emit(DeviceEvent::Disconnected);
+                false
+            }
+        }
+    }
+
+    /// Read whatever is available and emit an event per complete line.
+    /// Returns whether any bytes were processed.
+    fn pump(&mut self, events: &EventSink<'_>) -> bool {
+        let Some(transport) = self.transport.as_mut() else {
+            return false;
+        };
+
+        let mut buf = [0u8; 1024];
+        let n = match transport.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) => {
+                events.emit(DeviceEvent::Error(format!("read failed: {e}")));
+                self.transport = None;
+                self.state = MachineState::Disconnected;
+                events.emit(DeviceEvent::Disconnected);
+                return false;
+            }
+        };
+        if n == 0 {
+            return false;
+        }
+
+        self.partial.extend_from_slice(&buf[..n]);
+
+        // Split on newlines; a trailing fragment stays buffered for next time.
+        while let Some(pos) = self.partial.iter().position(|&b| b == b'\n') {
+            let line_bytes: Vec<u8> = self.partial.drain(..=pos).collect();
+            let raw = String::from_utf8_lossy(&line_bytes).trim().to_string();
+            if raw.is_empty() {
+                continue;
+            }
+            let response = self.dialect.parse_line(&raw);
+            if let Response::Status(status) = &response {
+                self.state = status.state;
+                events.emit(DeviceEvent::Status(status.clone()));
+            }
+            events.emit(DeviceEvent::Received { raw, response });
+        }
+
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Collect events until `predicate` is satisfied or the deadline passes.
+    fn wait_for<F>(handle: &DeviceHandle, mut predicate: F) -> Vec<DeviceEvent>
+    where
+        F: FnMut(&[DeviceEvent]) -> bool,
+    {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut all = Vec::new();
+        while Instant::now() < deadline {
+            all.extend(handle.poll());
+            if predicate(&all) {
+                return all;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        all
+    }
+
+    #[test]
+    fn connects_to_mock_and_reads_the_welcome_banner() {
+        let handle = DeviceHandle::spawn();
+        handle.send(DeviceCommand::ConnectMock);
+
+        let events = wait_for(&handle, |e| {
+            e.iter().any(|e| {
+                matches!(
+                    e,
+                    DeviceEvent::Received {
+                        response: Response::Welcome { .. },
+                        ..
+                    }
+                )
+            })
+        });
+
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, DeviceEvent::Connected(_)))
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            DeviceEvent::Received {
+                response: Response::Welcome { .. },
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn round_trips_a_command_and_gets_ok() {
+        let handle = DeviceHandle::spawn();
+        handle.send(DeviceCommand::ConnectMock);
+        handle.send(DeviceCommand::Send("G0 X10 Y20".into()));
+
+        let events = wait_for(&handle, |e| {
+            e.iter().any(|e| {
+                matches!(
+                    e,
+                    DeviceEvent::Received {
+                        response: Response::Ok,
+                        ..
+                    }
+                )
+            })
+        });
+
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, DeviceEvent::Sent(l) if l == "G0 X10 Y20"))
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            DeviceEvent::Received {
+                response: Response::Ok,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn polls_status_without_being_asked() {
+        let handle = DeviceHandle::spawn();
+        handle.send(DeviceCommand::ConnectMock);
+
+        // No explicit '?' from the test: the worker must poll on its own.
+        let events = wait_for(&handle, |e| {
+            e.iter()
+                .filter(|e| matches!(e, DeviceEvent::Status(_)))
+                .count()
+                >= 2
+        });
+
+        let statuses: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                DeviceEvent::Status(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        assert!(statuses.len() >= 2, "expected repeated polling");
+        assert_eq!(statuses[0].state, MachineState::Idle);
+    }
+
+    #[test]
+    fn reports_error_when_sending_while_disconnected() {
+        let handle = DeviceHandle::spawn();
+        handle.send(DeviceCommand::Send("G0 X1".into()));
+
+        let events = wait_for(&handle, |e| {
+            e.iter().any(|e| matches!(e, DeviceEvent::Error(_)))
+        });
+        assert!(events.iter().any(|e| matches!(e, DeviceEvent::Error(_))));
+    }
+
+    #[test]
+    fn disconnect_stops_the_status_stream() {
+        let handle = DeviceHandle::spawn();
+        handle.send(DeviceCommand::ConnectMock);
+        wait_for(&handle, |e| {
+            e.iter().any(|e| matches!(e, DeviceEvent::Status(_)))
+        });
+
+        handle.send(DeviceCommand::Disconnect);
+        wait_for(&handle, |e| {
+            e.iter().any(|e| matches!(e, DeviceEvent::Disconnected))
+        });
+
+        // Give the worker time to emit anything further, then confirm silence.
+        std::thread::sleep(STATUS_POLL_INTERVAL * 3);
+        let after = handle.poll();
+        assert!(
+            !after.iter().any(|e| matches!(e, DeviceEvent::Status(_))),
+            "status polling continued after disconnect"
+        );
+    }
+
+    #[test]
+    fn every_event_wakes_the_ui() {
+        // Regression: without a waker, a reactive UI never learns that a
+        // connection completed. It clicks Connect, goes idle, and the
+        // `Connected` event sits unread in the channel forever. Assert the
+        // callback fires at least once per event.
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let handle = {
+            let wakes = Arc::clone(&wakes);
+            DeviceHandle::spawn_with_waker(move || {
+                wakes.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+
+        handle.send(DeviceCommand::ConnectMock);
+        handle.send(DeviceCommand::Send("G0 X1".into()));
+
+        let events = wait_for(&handle, |e| {
+            e.iter().any(|e| {
+                matches!(
+                    e,
+                    DeviceEvent::Received {
+                        response: Response::Ok,
+                        ..
+                    }
+                )
+            })
+        });
+
+        assert!(!events.is_empty());
+        assert!(
+            wakes.load(Ordering::SeqCst) >= events.len(),
+            "{} wakes for {} events — the UI would miss some",
+            wakes.load(Ordering::SeqCst),
+            events.len()
+        );
+    }
+
+    #[test]
+    fn dropping_the_handle_shuts_the_thread_down() {
+        let handle = DeviceHandle::spawn();
+        handle.send(DeviceCommand::ConnectMock);
+        wait_for(&handle, |e| {
+            e.iter().any(|e| matches!(e, DeviceEvent::Connected(_)))
+        });
+        // Drop joins the thread; a hang here means the shutdown path is broken.
+        drop(handle);
+    }
+}

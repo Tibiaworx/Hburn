@@ -1,0 +1,16 @@
+/target
+**/*.rs.bk
+*.pdb
+
+# Editor / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# Local runtime artefacts
+/out
+*.nc
+*.gcode
+!tests/**/*.gcode

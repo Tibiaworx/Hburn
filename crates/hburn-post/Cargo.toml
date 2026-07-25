@@ -1,0 +1,14 @@
+[package]
+name = "hburn-post"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Toolpath IR to G-code post-processors for GRBL, grblHAL and FluidNC"
+
+[dependencies]
+hburn-geom.workspace = true
+hburn-toolpath.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+log.workspace = true

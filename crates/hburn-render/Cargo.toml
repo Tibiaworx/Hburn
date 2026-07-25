@@ -1,0 +1,15 @@
+[package]
+name = "hburn-render"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "wgpu scene renderer for the Hburn canvas"
+
+[dependencies]
+hburn-geom.workspace = true
+hburn-doc.workspace = true
+wgpu.workspace = true
+bytemuck.workspace = true
+lyon.workspace = true
+log.workspace = true

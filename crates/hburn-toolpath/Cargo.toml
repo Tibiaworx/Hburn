@@ -1,0 +1,14 @@
+[package]
+name = "hburn-toolpath"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Cut settings and geometry to device-neutral toolpath IR for Hburn"
+
+[dependencies]
+hburn-geom.workspace = true
+hburn-doc.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+log.workspace = true
