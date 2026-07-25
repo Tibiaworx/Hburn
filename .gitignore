@@ -14,3 +14,8 @@ desktop.ini
 *.nc
 *.gcode
 !tests/**/*.gcode
+
+# Test artwork of unknown provenance — keep it local rather than
+# redistributing it from this repository.
+test art/*.jpg
+test art/*.jpeg

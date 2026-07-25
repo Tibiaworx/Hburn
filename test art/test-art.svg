@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="180mm" height="120mm" viewBox="0 0 180 120">
+  <!-- Outer plate: red = cut -->
+  <rect x="10" y="10" width="160" height="100" rx="8" fill="none" stroke="#ff0000" stroke-width="0.5"/>
+
+  <!-- Mounting holes: also red, must be cut BEFORE the outline -->
+  <circle cx="25"  cy="25"  r="4" fill="none" stroke="#ff0000" stroke-width="0.5"/>
+  <circle cx="155" cy="25"  r="4" fill="none" stroke="#ff0000" stroke-width="0.5"/>
+  <circle cx="25"  cy="95"  r="4" fill="none" stroke="#ff0000" stroke-width="0.5"/>
+  <circle cx="155" cy="95"  r="4" fill="none" stroke="#ff0000" stroke-width="0.5"/>
+
+  <!-- Blue = score lines, a separate layer -->
+  <path d="M 45 60 L 135 60" fill="none" stroke="#0000ff" stroke-width="0.5"/>
+  <path d="M 90 35 L 90 85" fill="none" stroke="#0000ff" stroke-width="0.5"/>
+  <circle cx="90" cy="60" r="18" fill="none" stroke="#0000ff" stroke-width="0.5"/>
+
+  <!-- Nested group, to exercise transform composition -->
+  <g transform="translate(50,20)">
+    <g transform="translate(10,5)">
+      <rect x="0" y="0" width="12" height="8" fill="none" stroke="#00aa00" stroke-width="0.5"/>
+    </g>
+  </g>
+</svg>

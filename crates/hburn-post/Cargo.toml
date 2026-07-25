@@ -15,3 +15,4 @@ log.workspace = true
 
 [dev-dependencies]
 hburn-doc.workspace = true
+hburn-import.workspace = true
