@@ -573,67 +573,61 @@ impl HburnApp {
         }
     }
 
-    /// Tool selection, and whatever options the active tool has.
-    fn toolbar(&mut self, ui: &mut egui::Ui) {
-        use crate::shape_tool::ShapeKind;
-
-        egui::Panel::top("hburn-toolbar").show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for (id, label) in [
-                    (ToolId::Select, "Select"),
-                    (
-                        ToolId::Shape(ShapeKind::Rectangle),
-                        ShapeKind::Rectangle.label(),
-                    ),
-                    (
-                        ToolId::Shape(ShapeKind::Ellipse),
-                        ShapeKind::Ellipse.label(),
-                    ),
-                    (
-                        ToolId::Shape(ShapeKind::Polygon),
-                        ShapeKind::Polygon.label(),
-                    ),
-                    (ToolId::Text, "Text"),
-                ] {
-                    let hint = match id {
-                        ToolId::Select => "Select and transform. Esc returns here.",
-                        ToolId::Shape(kind) => kind.hint(),
-                        ToolId::Text => "Click the canvas to place text.",
-                    };
-                    if ui
-                        .selectable_label(self.active_tool == id, label)
-                        .on_hover_text(hint)
-                        .clicked()
-                    {
-                        self.active_tool = id;
-                        if let ToolId::Shape(kind) = id {
-                            self.shape_tool.kind = kind;
-                        }
+    /// The vertical tool strip down the left edge.
+    fn tool_strip(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::left("hburn-tools")
+            .exact_size(46.0)
+            .show(ui, |ui| {
+                if let Some(id) = crate::tool_strip::ui(ui, self.active_tool) {
+                    self.active_tool = id;
+                    if let ToolId::Shape(kind) = id {
+                        self.shape_tool.kind = kind;
                     }
                 }
+            });
+    }
 
+    /// Options for whatever tool is active.
+    ///
+    /// A separate bar from the strip because these need horizontal room — the
+    /// text box especially — and a 42px column has none.
+    fn tool_options(&mut self, ui: &mut egui::Ui) {
+        use crate::shape_tool::ShapeKind;
+
+        if self.active_tool == ToolId::Select {
+            return;
+        }
+
+        egui::Panel::top("hburn-tool-options").show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
                 if self.active_tool == ToolId::Shape(ShapeKind::Polygon) {
-                    ui.separator();
                     ui.label("Sides");
                     ui.add(
                         egui::DragValue::new(&mut self.shape_tool.sides)
                             .range(hburn_geom::MIN_POLYGON_SIDES..=hburn_geom::MAX_POLYGON_SIDES),
                     );
+                    ui.separator();
                 }
 
                 if self.active_tool == ToolId::Text {
-                    ui.separator();
-                    // Loading the font list is what makes the library
-                    // initialise, so it happens the first time Text is picked
-                    // rather than at startup.
                     let families = self.fonts().families();
                     if self.text_tool.spec.family.is_empty() {
                         self.text_tool.spec.family =
                             self.fonts().fallback_family().unwrap_or_default();
                     }
 
+                    // Typed here, before placing. Previously the only way to
+                    // set the string was to place the default text and then go
+                    // find the Shape panel, which is a strange way to be asked
+                    // to write something.
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.text_tool.spec.text)
+                            .desired_width(180.0)
+                            .hint_text("Text to place"),
+                    );
+
                     egui::ComboBox::from_id_salt("hburn-font")
-                        .width(160.0)
+                        .width(150.0)
                         .selected_text(self.text_tool.spec.family.clone())
                         .show_ui(ui, |ui| {
                             // Hundreds of families on a typical machine, so the
@@ -666,22 +660,17 @@ impl HburnApp {
 
                     ui.checkbox(&mut self.text_tool.spec.bold, "B");
                     ui.checkbox(&mut self.text_tool.spec.italic, "I");
+                    ui.separator();
                 }
 
-                ui.separator();
-                match self.active_tool {
-                    ToolId::Shape(_) => {
-                        ui.label("Layer");
-                        ui.add(egui::DragValue::new(&mut self.shape_tool.layer).range(0..=31))
-                            .on_hover_text("Cut layer new shapes are created on");
-                    }
-                    ToolId::Text => {
-                        ui.label("Layer");
-                        ui.add(egui::DragValue::new(&mut self.text_tool.layer).range(0..=31))
-                            .on_hover_text("Cut layer new text is created on");
-                    }
-                    ToolId::Select => {}
-                }
+                ui.label("Layer");
+                let layer = if self.active_tool == ToolId::Text {
+                    &mut self.text_tool.layer
+                } else {
+                    &mut self.shape_tool.layer
+                };
+                ui.add(egui::DragValue::new(layer).range(0..=31))
+                    .on_hover_text("Cut layer new shapes are created on");
             });
         });
     }
@@ -854,8 +843,11 @@ impl eframe::App for HburnApp {
         self.sync_title(ui.ctx());
         self.handle_close_request(ui.ctx());
         self.menu_bar(ui);
-        self.toolbar(ui);
+        self.tool_options(ui);
         self.status_bar(ui);
+        // After the top and bottom bars so it does not push them inward, and
+        // before the dock so the canvas fills what is left.
+        self.tool_strip(ui);
 
         // Keep the canvas bed in step with the machine profile.
         self.viewport.bed =

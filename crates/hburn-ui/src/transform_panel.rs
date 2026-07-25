@@ -22,6 +22,11 @@ pub struct TransformPanel {
     /// panel rewriting it from the document every frame.
     editing: Option<Field>,
     draft: f64,
+    /// The text box's contents, owned here so egui keeps its cursor.
+    text_draft: String,
+    /// Which shape `text_draft` belongs to, so selecting a different text run
+    /// reloads the box instead of pasting the last one's contents over it.
+    text_owner: Option<hburn_doc::ShapeId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,15 +157,27 @@ impl TransformPanel {
         let mut edited = spec.clone();
         let mut changed = false;
 
+        // A different shape needs the box reloaded *before* it is drawn, or one
+        // frame of the previous shape's text is shown over the new one.
+        adopt(&mut self.text_owner, &mut self.text_draft, id, &spec.text);
+
         // Multi-line: text on a laser is routinely two or three lines, and a
         // single-line box would make Enter mean "finish" instead of "newline".
-        changed |= ui
-            .add(
-                egui::TextEdit::multiline(&mut edited.text)
-                    .desired_rows(2)
-                    .desired_width(f32::INFINITY),
-            )
-            .changed();
+        let response = ui.add(
+            egui::TextEdit::multiline(&mut self.text_draft)
+                .desired_rows(2)
+                .desired_width(f32::INFINITY)
+                .hint_text("Type here"),
+        );
+        if response.changed() {
+            edited.text.clone_from(&self.text_draft);
+            changed = true;
+        }
+        // An outside change — undo, redo — reloads the box, but only once it is
+        // not being typed in. Checked after drawing because that is when focus
+        // is known; a frame's delay in reflecting an undo is invisible, whereas
+        // guessing at focus beforehand would risk eating a keystroke.
+        refresh(&mut self.text_draft, &spec.text, response.has_focus());
 
         egui::Grid::new("hburn-text-edit")
             .num_columns(2)
@@ -375,6 +392,44 @@ impl TransformPanel {
     }
 }
 
+// The text box cannot bind straight to the document. Rebuilding the `String`
+// every frame hands egui a freshly allocated one on each keystroke, which
+// resets the cursor to the end and drops any selection — the box looks live and
+// cannot actually be typed in. So the panel owns the string, and these two
+// functions reconcile it.
+
+/// Take ownership of the box for `id`, reloading it if it belonged to another
+/// shape. Returns whether it was reloaded.
+///
+/// Unconditional, because showing one shape's text while another is selected
+/// would write it into the wrong shape on the next keystroke.
+fn adopt(
+    owner: &mut Option<hburn_doc::ShapeId>,
+    draft: &mut String,
+    id: hburn_doc::ShapeId,
+    document_text: &str,
+) -> bool {
+    if *owner == Some(id) {
+        return false;
+    }
+    *owner = Some(id);
+    draft.clear();
+    draft.push_str(document_text);
+    true
+}
+
+/// Pull an outside change back into the box, unless it is being typed in.
+///
+/// Equality is checked first: reallocating an identical string would reset the
+/// cursor just as surely as a different one.
+fn refresh(draft: &mut String, document_text: &str, has_focus: bool) {
+    if has_focus || draft == document_text {
+        return;
+    }
+    draft.clear();
+    draft.push_str(document_text);
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Align {
     Left,
@@ -505,6 +560,67 @@ mod tests {
                 ToolAction::SelectAdded(_) | ToolAction::Repaint => {}
             }
         }
+    }
+
+    /// Two distinct shape ids, from a real document.
+    fn two_ids() -> (Document, hburn_doc::ShapeId, hburn_doc::ShapeId) {
+        let mut doc = Document::new();
+        let a = doc.add(square(0.0, 0.0, 10.0));
+        let b = doc.add(square(20.0, 0.0, 10.0));
+        (doc, a, b)
+    }
+
+    #[test]
+    fn typing_is_not_overwritten_by_the_document() {
+        // The bug this guards: binding the box straight to the document handed
+        // egui a new String every keystroke, which reset the cursor and made
+        // the field impossible to type in.
+        let mut draft = "Hell".to_string();
+        refresh(&mut draft, "Hel", true);
+        assert_eq!(draft, "Hell", "the document clobbered what was being typed");
+    }
+
+    #[test]
+    fn an_outside_change_reloads_the_box_when_it_is_not_focused() {
+        // Undo has to be visible in the field, or the box and the canvas
+        // disagree about what the text says.
+        let mut draft = "Hello".to_string();
+        refresh(&mut draft, "Hi", false);
+        assert_eq!(draft, "Hi");
+    }
+
+    #[test]
+    fn selecting_another_shape_reloads_even_while_focused() {
+        // Otherwise the previous shape's text is shown over the new one, and
+        // the next keystroke writes it into the wrong shape.
+        let (_doc, a, b) = two_ids();
+        let mut owner = Some(a);
+        let mut draft = "First".to_string();
+
+        assert!(adopt(&mut owner, &mut draft, b, "Second"));
+        assert_eq!(draft, "Second");
+        assert_eq!(owner, Some(b));
+    }
+
+    #[test]
+    fn staying_on_one_shape_does_not_disturb_the_box() {
+        // Adopt runs every frame; if it reloaded each time, nothing could ever
+        // be typed.
+        let (_doc, a, _) = two_ids();
+        let mut owner = Some(a);
+        let mut draft = "Half typed".to_string();
+
+        assert!(!adopt(&mut owner, &mut draft, a, "Different"));
+        assert_eq!(draft, "Half typed");
+    }
+
+    #[test]
+    fn an_unchanged_document_leaves_the_draft_alone() {
+        // Reallocating an identical string would reset the cursor just as
+        // surely as a different one.
+        let mut draft = "Same".to_string();
+        refresh(&mut draft, "Same", false);
+        assert_eq!(draft, "Same");
     }
 
     #[test]

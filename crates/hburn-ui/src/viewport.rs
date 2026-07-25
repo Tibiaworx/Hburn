@@ -337,7 +337,10 @@ impl Viewport {
 
         // Keys only apply when the canvas has focus, so Delete in a text field
         // does not wipe the selection.
-        if response.hovered() || response.has_focus() {
+        // Not while a text field has the keyboard. Hovering the canvas is
+        // enough to reach this, so typing "Delete" into the text box with the
+        // pointer resting over the artwork would delete the shape instead.
+        if (response.hovered() || response.has_focus()) && !ui.ctx().egui_wants_keyboard_input() {
             let keys = ui.input(|i| {
                 let mut keys = Vec::new();
                 if i.key_pressed(egui::Key::Escape) {

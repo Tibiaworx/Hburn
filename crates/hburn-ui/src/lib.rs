@@ -21,6 +21,7 @@ pub mod shape_tool;
 pub mod snap;
 pub mod text_tool;
 pub mod tool;
+pub mod tool_strip;
 pub mod transform_panel;
 pub mod viewport;
 
