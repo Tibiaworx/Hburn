@@ -83,11 +83,34 @@ impl Op {
         }
     }
 
-    /// Whether this op removes material.
+    /// Whether this op is a cutting *move*, regardless of power.
+    ///
+    /// Includes zero-power moves: overscan lead-ins are `Cut` ops at `S0`
+    /// precisely so the planner does not decelerate at the material's edge.
     #[must_use]
     pub fn is_cut(&self) -> bool {
         matches!(self, Self::Cut { .. } | Self::Arc { .. })
     }
+
+    /// Whether this op actually removes material.
+    ///
+    /// Distinct from [`Op::is_cut`]: a raster row is mostly zero-power lead-in
+    /// and blank-region moves, and counting those as cutting would overstate
+    /// how much of a job is real burning.
+    #[must_use]
+    pub fn is_burning(&self) -> bool {
+        match self {
+            Self::Cut { power, .. } | Self::Arc { power, .. } => *power > 0.0,
+            _ => false,
+        }
+    }
+}
+
+/// Whether a move removes material.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MoveKind {
+    Burn,
+    Travel,
 }
 
 /// A complete generated job.
@@ -143,36 +166,46 @@ impl Toolpath {
         bounds
     }
 
-    /// Total distance cut, in millimetres. Arcs are measured along the chord,
-    /// which understates them slightly.
+    /// Total distance actually burned, in millimetres.
+    ///
+    /// Counts only moves with power above zero. Overscan lead-ins and the blank
+    /// gaps between runs in a raster row are `Cut` ops at `S0`, and including
+    /// them would overstate a photo engrave by a wide margin. Arcs are measured
+    /// along the chord, which understates them slightly.
     #[must_use]
     pub fn cut_distance(&self) -> f64 {
         self.traverse()
-            .filter(|(_, _, cut)| *cut)
+            .filter(|(_, _, kind)| *kind == MoveKind::Burn)
             .map(|(a, b, _)| (b - a).hypot())
             .sum()
     }
 
     /// Total distance travelled with the laser off, in millimetres.
     ///
-    /// This is what the travel optimizer exists to reduce, so it doubles as the
-    /// optimizer's objective function.
+    /// Includes both rapids and zero-power cut moves, because both are time
+    /// spent not removing material. This is what the travel optimizer exists to
+    /// reduce, so it doubles as the optimizer's objective function.
     #[must_use]
     pub fn rapid_distance(&self) -> f64 {
         self.traverse()
-            .filter(|(_, _, cut)| !*cut)
+            .filter(|(_, _, kind)| *kind != MoveKind::Burn)
             .map(|(a, b, _)| (b - a).hypot())
             .sum()
     }
 
-    /// Yield `(from, to, is_cut)` for every move, tracking head position.
-    fn traverse(&self) -> impl Iterator<Item = (Point, Point, bool)> + '_ {
+    /// Yield `(from, to, kind)` for every move, tracking head position.
+    fn traverse(&self) -> impl Iterator<Item = (Point, Point, MoveKind)> + '_ {
         let mut head = Point::new(0.0, 0.0);
         self.ops.iter().filter_map(move |op| {
             let to = op.end_point()?;
             let from = head;
             head = to;
-            Some((from, to, op.is_cut()))
+            let kind = if op.is_burning() {
+                MoveKind::Burn
+            } else {
+                MoveKind::Travel
+            };
+            Some((from, to, kind))
         })
     }
 
@@ -253,6 +286,37 @@ mod tests {
 
         assert!((tp.cut_distance() - 5.0).abs() < 1e-9);
         assert!((tp.rapid_distance() - 20.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn zero_power_moves_count_as_travel_not_as_cutting() {
+        // Overscan lead-ins are Cut ops at S0 so the planner does not
+        // decelerate at the material edge. Reporting them as "cut" would
+        // overstate a raster engrave by a wide margin, since most of a photo
+        // row is zero-power lead and blank gaps.
+        let mut tp = Toolpath::new();
+        tp.push(Op::Cut {
+            to: Point::new(10.0, 0.0),
+            feed: 600.0,
+            power: 0.0,
+        });
+        tp.push(cut(30.0, 0.0)); // 20mm at real power
+        tp.push(Op::Cut {
+            to: Point::new(40.0, 0.0),
+            feed: 600.0,
+            power: 0.0,
+        });
+
+        assert!(
+            (tp.cut_distance() - 20.0).abs() < 1e-9,
+            "{}",
+            tp.cut_distance()
+        );
+        assert!(
+            (tp.rapid_distance() - 20.0).abs() < 1e-9,
+            "{}",
+            tp.rapid_distance()
+        );
     }
 
     #[test]

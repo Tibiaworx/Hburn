@@ -152,7 +152,9 @@ pub fn generate(doc: &Document, opts: &GenerateOptions) -> Result<Toolpath, Tool
         toolpath.push(Op::AirAssist { on: false });
     }
 
-    if toolpath.ops.iter().all(|op| !op.is_cut()) {
+    // `is_burning`, not `is_cut`: a program made only of zero-power lead moves
+    // would technically contain cut ops while removing no material at all.
+    if !toolpath.ops.iter().any(Op::is_burning) {
         return Err(ToolpathError::NothingToCut);
     }
 
