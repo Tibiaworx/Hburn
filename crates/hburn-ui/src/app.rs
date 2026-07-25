@@ -77,6 +77,8 @@ pub struct HburnApp {
     /// setup, so this is not worth deferring further — the `OnceLock` is here
     /// to keep it to *once*, not to postpone it.
     fonts: std::sync::OnceLock<hburn_text::FontLibrary>,
+    /// Saved cut settings, shared across every project.
+    materials: hburn_doc::MaterialLibrary,
     snap: crate::snap::SnapSettings,
     transform: crate::transform_panel::TransformPanel,
     viewport: Viewport,
@@ -149,6 +151,16 @@ impl HburnApp {
             shape_tool: crate::shape_tool::ShapeTool::new(crate::shape_tool::ShapeKind::Rectangle),
             text_tool: crate::text_tool::TextTool::new(),
             fonts: std::sync::OnceLock::new(),
+            // A library that fails to load is reported when the panel is first
+            // used rather than here, where there is no console to report into
+            // yet. An unreadable file must not stop the app opening.
+            materials: hburn_doc::default_library_path()
+                .and_then(|path| {
+                    hburn_doc::MaterialLibrary::load(&path)
+                        .map_err(|e| log::warn!("could not read the material library: {e}"))
+                        .ok()
+                })
+                .unwrap_or_default(),
             snap: crate::snap::SnapSettings::default(),
             transform: crate::transform_panel::TransformPanel::new(),
             viewport: Viewport::default(),
@@ -168,6 +180,77 @@ impl HburnApp {
             needs_fit: true,
             shown_title: String::new(),
             closing: false,
+        }
+    }
+
+    /// Carry out what the material row asked for.
+    ///
+    /// Applying goes through the history stack — it replaces every cut setting
+    /// on the layer at once, which is exactly the kind of change someone wants
+    /// to take back after seeing the preview.
+    fn apply_material_actions(&mut self, actions: Vec<crate::layers::MaterialAction>) {
+        use crate::layers::MaterialAction;
+
+        let mut library_changed = false;
+        for action in actions {
+            match action {
+                MaterialAction::Apply { layer, name } => {
+                    let Some(material) = self.materials.get(&name) else {
+                        continue;
+                    };
+                    if hburn_doc::machine_differs(material, &self.job.profile.name) {
+                        self.console.push_notice_error(format!(
+                            "{name} was saved on {} — check the power before running it here",
+                            material.machine
+                        ));
+                    }
+                    let settings = material.settings.clone();
+                    self.history.push(
+                        &mut self.doc,
+                        Box::new(hburn_doc::SetCutSettingsEdit::new(layer, settings)),
+                    );
+                    self.after_edit();
+                }
+
+                MaterialAction::Save { layer, name } => {
+                    let Some(settings) = self.doc.layer(layer).map(|l| l.settings.clone()) else {
+                        continue;
+                    };
+                    self.materials.insert(hburn_doc::Material::new(
+                        name.clone(),
+                        self.job.profile.name.clone(),
+                        settings,
+                    ));
+                    library_changed = true;
+                    log::info!("saved material {name}");
+                }
+
+                MaterialAction::Delete { name } => {
+                    library_changed |= self.materials.remove(&name);
+                }
+            }
+        }
+
+        if library_changed {
+            self.save_materials();
+        }
+    }
+
+    /// Write the material library out.
+    ///
+    /// Immediately on every change rather than at exit: these are numbers found
+    /// by burning test grids, and losing them to a crash would mean burning
+    /// them again.
+    fn save_materials(&mut self) {
+        let Some(path) = hburn_doc::default_library_path() else {
+            self.console
+                .push_notice_error("no config directory — materials cannot be saved".to_string());
+            return;
+        };
+        if let Err(e) = self.materials.save(&path) {
+            log::error!("could not save materials: {e}");
+            self.console
+                .push_notice_error(format!("could not save materials: {e}"));
         }
     }
 
@@ -855,7 +938,12 @@ impl eframe::App for HburnApp {
 
         let style = egui_dock::Style::from_egui(ui.style().as_ref());
         let mut actions = Vec::new();
+        let mut material_actions = Vec::new();
         let fonts = self.fonts.get_or_init(hburn_text::FontLibrary::system);
+        // Copied out before the struct below borrows `job` mutably. Only used
+        // to label presets from another machine, so a clone per frame of a
+        // short string is not worth restructuring for.
+        let machine_name = self.job.profile.name.clone();
         let mut viewer = Viewer {
             doc: &mut self.doc,
             project: &mut self.project,
@@ -871,6 +959,9 @@ impl eframe::App for HburnApp {
             // Resolved before the borrow above so the library is initialised
             // outside it; `fonts()` takes `&self` and would otherwise clash.
             fonts,
+            materials: &self.materials,
+            machine_name: &machine_name,
+            material_actions: &mut material_actions,
             snap: &mut self.snap,
             transform: &mut self.transform,
             unit: &self.unit,
@@ -895,6 +986,9 @@ impl eframe::App for HburnApp {
 
         let ctx = ui.ctx().clone();
         self.apply_tool_actions(&ctx, actions);
+        if !material_actions.is_empty() {
+            self.apply_material_actions(material_actions);
+        }
     }
 }
 
@@ -905,6 +999,10 @@ struct Viewer<'a> {
     selection: &'a mut Selection,
     tool: &'a mut dyn crate::tool::Tool,
     fonts: &'a hburn_text::FontLibrary,
+    materials: &'a hburn_doc::MaterialLibrary,
+    /// Device profile name, for warning about presets from another machine.
+    machine_name: &'a str,
+    material_actions: &'a mut Vec<crate::layers::MaterialAction>,
     snap: &'a mut crate::snap::SnapSettings,
     transform: &'a mut crate::transform_panel::TransformPanel,
     unit: &'a Unit,
@@ -986,7 +1084,13 @@ impl egui_dock::TabViewer for Viewer<'_> {
                 // Changing a cut setting invalidates any generated toolpath:
                 // showing a preview that no longer matches what would be cut is
                 // worse than showing none.
-                if self.layers.ui(ui, self.doc) {
+                if self.layers.ui(
+                    ui,
+                    self.doc,
+                    self.materials,
+                    self.machine_name,
+                    self.material_actions,
+                ) {
                     self.job.invalidate();
                     self.project.touch();
                 }

@@ -22,6 +22,7 @@ pub mod document;
 pub mod edit;
 pub mod image;
 pub mod layer;
+pub mod material;
 pub mod select;
 
 pub use select::{SelectMode, Selection};
@@ -43,6 +44,9 @@ pub use layer::{
     CUT_LAYER_COUNT, CutSettings, DitherMode, Layer, LayerMode, TOOL_LAYER_COUNT, TOTAL_LAYERS,
     default_layer_color, default_layers,
 };
+pub use material::{
+    LIBRARY_VERSION, Material, MaterialLibrary, default_library_path, machine_differs,
+};
 
 /// Errors from document operations.
 #[derive(Debug, thiserror::Error)]
@@ -55,4 +59,6 @@ pub enum DocError {
         "project was written by a newer version of Hburn (schema {found}, this build supports {supported})"
     )]
     UnsupportedVersion { found: u32, supported: u32 },
+    #[error("{0}")]
+    Io(#[source] std::io::Error),
 }

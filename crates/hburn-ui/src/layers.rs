@@ -15,12 +15,42 @@ const MODES: [LayerMode; 5] = [
 pub struct LayersPanel {
     /// Layer whose settings are expanded, if any.
     selected: Option<u8>,
+    /// Name being typed into the save-material box.
+    new_material: String,
+}
+
+/// What the material row wants the app to do.
+///
+/// Returned rather than performed because the library lives in the app and
+/// writing it to disk is not something a panel should be doing mid-frame.
+#[derive(Debug, Clone)]
+pub enum MaterialAction {
+    /// Copy a saved material's settings onto this layer.
+    Apply {
+        layer: u8,
+        name: String,
+    },
+    /// Save this layer's settings under a name, replacing any match.
+    Save {
+        layer: u8,
+        name: String,
+    },
+    Delete {
+        name: String,
+    },
 }
 
 impl LayersPanel {
     /// Draw the panel. Returns true if anything changed, so the caller knows to
     /// invalidate a previously generated toolpath.
-    pub fn ui(&mut self, ui: &mut egui::Ui, doc: &mut Document) -> bool {
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        doc: &mut Document,
+        materials: &hburn_doc::MaterialLibrary,
+        machine: &str,
+        actions: &mut Vec<MaterialAction>,
+    ) -> bool {
         let mut changed = false;
 
         // Only layers that actually hold geometry. Showing all 32 would bury
@@ -41,14 +71,22 @@ impl LayersPanel {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for index in used {
-                    changed |= self.layer_row(ui, doc, index);
+                    changed |= self.layer_row(ui, doc, index, materials, machine, actions);
                 }
             });
 
         changed
     }
 
-    fn layer_row(&mut self, ui: &mut egui::Ui, doc: &mut Document, index: u8) -> bool {
+    fn layer_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        doc: &mut Document,
+        index: u8,
+        materials: &hburn_doc::MaterialLibrary,
+        machine: &str,
+        actions: &mut Vec<MaterialAction>,
+    ) -> bool {
         let mut changed = false;
         let shape_count = doc.iter().filter(|(_, s)| s.layer == index).count();
 
@@ -115,12 +153,119 @@ impl LayersPanel {
         });
 
         if self.selected == Some(index) && !is_tool {
+            self.material_row(ui, doc, index, materials, machine, actions);
             changed |= Self::settings_editor(ui, doc, index);
             changed |= Self::image_editor(ui, doc, index);
         }
 
         ui.separator();
         changed
+    }
+
+    /// Load a saved material onto this layer, or save this layer as one.
+    fn material_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        doc: &Document,
+        index: u8,
+        materials: &hburn_doc::MaterialLibrary,
+        machine: &str,
+        actions: &mut Vec<MaterialAction>,
+    ) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Material");
+
+            egui::ComboBox::from_id_salt(("hburn-material", index))
+                .width(190.0)
+                .selected_text(if materials.is_empty() {
+                    "None saved".to_string()
+                } else {
+                    "Load…".to_string()
+                })
+                .show_ui(ui, |ui| {
+                    for material in materials.iter() {
+                        // Settings tuned on another machine transfer
+                        // arithmetically but not physically — power is stored
+                        // normalized, so 40% of a 5W diode reads as 40% of a
+                        // 60W CO2. Flagged in the list rather than after the
+                        // fact.
+                        let mismatch = hburn_doc::machine_differs(material, machine);
+                        let label = if mismatch {
+                            format!("{}  (from {})", material.name, material.machine)
+                        } else {
+                            material.name.clone()
+                        };
+
+                        let response = ui.selectable_label(false, label).on_hover_text(format!(
+                            "{}{}{}",
+                            material.summary(),
+                            if material.thickness_mm > 0.0 {
+                                format!("\n{:.1} mm stock", material.thickness_mm)
+                            } else {
+                                String::new()
+                            },
+                            if material.notes.is_empty() {
+                                String::new()
+                            } else {
+                                format!("\n{}", material.notes)
+                            }
+                        ));
+                        if response.clicked() {
+                            actions.push(MaterialAction::Apply {
+                                layer: index,
+                                name: material.name.clone(),
+                            });
+                            ui.close();
+                        }
+                    }
+
+                    if !materials.is_empty() {
+                        ui.separator();
+                    }
+                    for material in materials.iter() {
+                        if ui
+                            .selectable_label(false, format!("Delete {}", material.name))
+                            .clicked()
+                        {
+                            actions.push(MaterialAction::Delete {
+                                name: material.name.clone(),
+                            });
+                            ui.close();
+                        }
+                    }
+                });
+
+            ui.add(
+                egui::TextEdit::singleline(&mut self.new_material)
+                    .desired_width(130.0)
+                    .hint_text("Save as…"),
+            );
+
+            let name = self.new_material.trim().to_string();
+            let exists = materials.get(&name).is_some();
+            if ui
+                .add_enabled(!name.is_empty(), egui::Button::new("Save"))
+                .on_hover_text(if exists {
+                    "Replace the saved settings under this name"
+                } else {
+                    "Save this layer's settings for reuse"
+                })
+                .clicked()
+            {
+                actions.push(MaterialAction::Save { layer: index, name });
+                self.new_material.clear();
+            }
+        });
+
+        if let Some(layer) = doc.layer(index)
+            && layer.settings.max_power > 0.9
+        {
+            // Not a rule, a reminder: presets are usually captured after a
+            // successful cut, and full power is rarely where one lands.
+            ui.weak("Saving at over 90% power — worth checking that is intended.");
+        }
+
+        ui.separator();
     }
 
     /// Per-image tonal adjustments for the images on this layer.

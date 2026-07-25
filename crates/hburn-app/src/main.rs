@@ -6,17 +6,61 @@
 
 use anyhow::Context as _;
 
+/// The application icon, kept as its source SVG.
+///
+/// Rasterized at startup rather than shipped as a pre-rendered PNG, so the
+/// drawing stays the single source of truth and the size can follow whatever
+/// the platform asks for instead of being fixed at export time.
+const ICON_SVG: &[u8] = include_bytes!("../../../icons/HCADicon.svg");
+
+/// Square edge, in pixels, to rasterize the icon at.
+///
+/// Windows picks 16/32/48 from this and Wayland wants something large; 256 is
+/// comfortably above all of them and downscales cleanly.
+const ICON_PX: u32 = 256;
+
+/// Render the icon to the RGBA buffer eframe wants.
+///
+/// Returns `None` rather than failing the launch: a missing icon is cosmetic,
+/// and refusing to start a laser controller over it would not be.
+fn load_icon() -> Option<egui::IconData> {
+    let tree = usvg::Tree::from_data(ICON_SVG, &usvg::Options::default())
+        .map_err(|e| log::warn!("could not parse the app icon: {e}"))
+        .ok()?;
+
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(ICON_PX, ICON_PX)?;
+    // Fit the drawing to the square, whatever aspect it was authored at.
+    let size = tree.size();
+    let scale = f32::from(u16::try_from(ICON_PX).ok()?) / size.width().max(size.height());
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
+
+    Some(egui::IconData {
+        rgba: pixmap.take(),
+        width: ICON_PX,
+        height: ICON_PX,
+    })
+}
+
 fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(
         env_logger::Env::default().default_filter_or("info,wgpu_core=warn,wgpu_hal=warn,naga=warn"),
     )
     .init();
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Hburn")
+        .with_inner_size([1400.0, 900.0])
+        .with_min_inner_size([900.0, 600.0]);
+    if let Some(icon) = load_icon() {
+        viewport = viewport.with_icon(icon);
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Hburn")
-            .with_inner_size([1400.0, 900.0])
-            .with_min_inner_size([900.0, 600.0]),
+        viewport,
         // Must match hburn_ui::MSAA_SAMPLES: the canvas render pipeline is
         // built for that sample count and a mismatch panics at draw time.
         multisampling: hburn_ui::MSAA_SAMPLES as u16,

@@ -12,6 +12,9 @@ path = "src/main.rs"
 
 [dependencies]
 hburn-ui.workspace = true
+# Rasterizes the app icon from its source SVG at startup.
+resvg.workspace = true
+usvg.workspace = true
 eframe.workspace = true
 egui.workspace = true
 anyhow.workspace = true

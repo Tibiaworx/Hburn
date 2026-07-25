@@ -48,6 +48,9 @@ rstar = "0.13"
 
 # --- import / export ---
 usvg = "0.47"
+# Same version as usvg, deliberately: resvg re-exports it, and a mismatch would
+# link two incompatible copies of the SVG tree.
+resvg = "0.47"
 dxf = "0.6"
 image = "0.25"
 vtracer = "0.6"
