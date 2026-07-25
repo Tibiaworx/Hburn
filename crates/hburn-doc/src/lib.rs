@@ -23,7 +23,7 @@ pub mod layer;
 
 pub use document::{Document, DocumentMeta, Geometry, SCHEMA_VERSION, Shape, ShapeId};
 pub use layer::{
-    CUT_LAYER_COUNT, CutSettings, Layer, LayerMode, TOOL_LAYER_COUNT, TOTAL_LAYERS,
+    CUT_LAYER_COUNT, CutSettings, DitherMode, Layer, LayerMode, TOOL_LAYER_COUNT, TOTAL_LAYERS,
     default_layer_color, default_layers,
 };
 

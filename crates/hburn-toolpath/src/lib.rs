@@ -17,8 +17,10 @@
 //! preview renderer consumes the same IR, so what the user sees is exactly
 //! what will run.
 
+pub mod fill;
 pub mod generate;
 pub mod ir;
 
+pub use fill::{FillOptions, Span, generate_fill};
 pub use generate::{GenerateOptions, ToolpathError, generate};
 pub use ir::{LaserMode, Op, Toolpath};

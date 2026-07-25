@@ -1,8 +1,11 @@
 //! Document to toolpath: resolve, order, emit.
 
+use crate::fill::{FillOptions, generate_fill};
 use crate::ir::{LaserMode, Op, Toolpath};
-use hburn_doc::{Document, LayerMode};
-use hburn_geom::{ContainmentTree, MACHINE_TOLERANCE_MM, Point, Polyline, flatten_bezpath};
+use hburn_doc::{CutSettings, Document, LayerMode};
+use hburn_geom::{
+    ContainmentTree, EPSILON, MACHINE_TOLERANCE_MM, Point, Polyline, flatten_bezpath,
+};
 
 /// Knobs for toolpath generation.
 #[derive(Debug, Clone)]
@@ -60,7 +63,7 @@ pub fn generate(doc: &Document, opts: &GenerateOptions) -> Result<Toolpath, Tool
         let mut settings = layer.settings.clone();
         settings.sanitize();
 
-        if settings.mode != LayerMode::Line {
+        if !settings.mode.is_implemented() {
             return Err(ToolpathError::UnsupportedMode {
                 layer: layer_index,
                 mode: settings.mode.label(),
@@ -114,35 +117,14 @@ pub fn generate(doc: &Document, opts: &GenerateOptions) -> Result<Toolpath, Tool
                 toolpath.push(Op::ZMove { z });
             }
 
-            for &index in &order {
-                let mut contour = contours[index].clone();
+            // Fill first, then outline. Burning the outline before clearing the
+            // interior lets the part come free while the fill is still running.
+            if matches!(settings.mode, LayerMode::Fill | LayerMode::FillAndLine) {
+                head = emit_fill(&mut toolpath, &contours, &settings, head);
+            }
 
-                if opts.best_start_point && contour.closed {
-                    rotate_to_nearest(&mut contour, head);
-                }
-
-                let Some(start) = contour.start() else {
-                    continue;
-                };
-                toolpath.push(Op::Rapid { to: start });
-
-                for point in contour.points.iter().skip(1) {
-                    toolpath.push(Op::Cut {
-                        to: *point,
-                        feed: settings.speed,
-                        power: settings.max_power,
-                    });
-                }
-                if contour.closed {
-                    toolpath.push(Op::Cut {
-                        to: start,
-                        feed: settings.speed,
-                        power: settings.max_power,
-                    });
-                    head = start;
-                } else {
-                    head = contour.end().unwrap_or(start);
-                }
+            if matches!(settings.mode, LayerMode::Line | LayerMode::FillAndLine) {
+                head = emit_outlines(&mut toolpath, &contours, &order, &settings, head, opts);
             }
         }
 
@@ -162,6 +144,103 @@ pub fn generate(doc: &Document, opts: &GenerateOptions) -> Result<Toolpath, Tool
 
     toolpath.origin = Some(Point::new(0.0, 0.0));
     Ok(toolpath)
+}
+
+/// Emit contour-following cuts, returning the new head position.
+fn emit_outlines(
+    toolpath: &mut Toolpath,
+    contours: &[Polyline],
+    order: &[usize],
+    settings: &CutSettings,
+    mut head: Point,
+    opts: &GenerateOptions,
+) -> Point {
+    for &index in order {
+        let mut contour = contours[index].clone();
+
+        if opts.best_start_point && contour.closed {
+            rotate_to_nearest(&mut contour, head);
+        }
+
+        let Some(start) = contour.start() else {
+            continue;
+        };
+        toolpath.push(Op::Rapid { to: start });
+
+        for point in contour.points.iter().skip(1) {
+            toolpath.push(Op::Cut {
+                to: *point,
+                feed: settings.speed,
+                power: settings.max_power,
+            });
+        }
+        if contour.closed {
+            toolpath.push(Op::Cut {
+                to: start,
+                feed: settings.speed,
+                power: settings.max_power,
+            });
+            head = start;
+        } else {
+            head = contour.end().unwrap_or(start);
+        }
+    }
+    head
+}
+
+/// Emit scan-line fill, returning the new head position.
+///
+/// All contours on the layer are filled as one region rather than shape by
+/// shape, so a hole cut in one shape correctly excludes material from another
+/// overlapping it.
+fn emit_fill(
+    toolpath: &mut Toolpath,
+    contours: &[Polyline],
+    settings: &CutSettings,
+    mut head: Point,
+) -> Point {
+    let fill_options = FillOptions {
+        interval: settings.interval,
+        angle: settings.fill_angle,
+        overscan: settings.overscan,
+        bidirectional: settings.bidirectional,
+        cross_hatch: settings.cross_hatch,
+    };
+
+    for span in generate_fill(contours, &fill_options) {
+        // Rapid to the lead-in, then hold a continuous G1 through the whole
+        // span. The lead-in and lead-out are cut moves at zero power rather
+        // than rapids: a G0 would decelerate to a stop at the material's edge,
+        // which is exactly what overscan exists to prevent.
+        toolpath.push(Op::Rapid { to: span.lead_in });
+
+        if (span.start - span.lead_in).hypot() > EPSILON {
+            toolpath.push(Op::Cut {
+                to: span.start,
+                feed: settings.speed,
+                power: 0.0,
+            });
+        }
+
+        toolpath.push(Op::Cut {
+            to: span.end,
+            feed: settings.speed,
+            power: settings.max_power,
+        });
+
+        if (span.lead_out - span.end).hypot() > EPSILON {
+            toolpath.push(Op::Cut {
+                to: span.lead_out,
+                feed: settings.speed,
+                power: 0.0,
+            });
+            head = span.lead_out;
+        } else {
+            head = span.end;
+        }
+    }
+
+    head
 }
 
 /// Decide the order contours are cut in.
@@ -306,14 +385,180 @@ mod tests {
         // Silently skipping a layer the user enabled would produce a job that
         // looks fine and cuts half the design.
         let mut doc = doc_with(vec![square_path(0.0, 0.0, 10.0)]);
-        doc.layer_mut(0).expect("layer 0").settings.mode = LayerMode::Fill;
+        doc.layer_mut(0).expect("layer 0").settings.mode = LayerMode::OffsetFill;
 
         assert_eq!(
             generate(&doc, &GenerateOptions::default()),
             Err(ToolpathError::UnsupportedMode {
                 layer: 0,
-                mode: "Fill"
+                mode: "Offset Fill"
             })
+        );
+    }
+
+    /// A document set up for fill, with a known interval and no overscan.
+    fn fill_doc(paths: Vec<BezPath>, interval: f64) -> Document {
+        let mut doc = doc_with(paths);
+        let s = &mut doc.layer_mut(0).expect("layer 0").settings;
+        s.mode = LayerMode::Fill;
+        s.interval = interval;
+        s.overscan = 0.0;
+        s.bidirectional = false;
+        doc
+    }
+
+    #[test]
+    fn fill_mode_sweeps_the_interior() {
+        // 10mm square at 1mm interval: 10 scan lines of 10mm.
+        let doc = fill_doc(vec![square_path(0.0, 0.0, 10.0)], 1.0);
+        let tp = generate(&doc, &GenerateOptions::default()).expect("generates");
+
+        assert!(
+            (tp.cut_distance() - 100.0).abs() < 1e-6,
+            "cut {}mm, expected 100",
+            tp.cut_distance()
+        );
+    }
+
+    #[test]
+    fn fill_respects_holes() {
+        // A 20mm square with a 10mm hole: fill area is 400 - 100 = 300mm².
+        // At 0.5mm interval that is 600mm of sweep.
+        let doc = fill_doc(
+            vec![square_path(0.0, 0.0, 20.0), square_path(5.0, 5.0, 10.0)],
+            0.5,
+        );
+        let tp = generate(&doc, &GenerateOptions::default()).expect("generates");
+
+        let expected = 300.0 / 0.5;
+        let error = (tp.cut_distance() - expected).abs() / expected;
+        assert!(
+            error < 0.02,
+            "cut {}mm, expected ~{expected}",
+            tp.cut_distance()
+        );
+    }
+
+    #[test]
+    fn overscan_is_emitted_at_zero_power_not_as_a_rapid() {
+        // A G0 would decelerate to a stop at the material's edge, which defeats
+        // the entire purpose of overscan. The lead-in must be a G1 at S0 so the
+        // planner carries speed through into the burn.
+        let mut doc = fill_doc(vec![square_path(0.0, 0.0, 10.0)], 5.0);
+        doc.layer_mut(0).expect("layer 0").settings.overscan = 3.0;
+        let tp = generate(&doc, &GenerateOptions::default()).expect("generates");
+
+        let zero_power_cuts = tp
+            .ops
+            .iter()
+            .filter(|op| matches!(op, Op::Cut { power, .. } if *power == 0.0))
+            .count();
+        assert!(zero_power_cuts > 0, "no zero-power lead moves emitted");
+
+        // The burn itself is unchanged: 2 lines x 10mm.
+        let burned: f64 = {
+            let mut head = hburn_geom::Point::new(0.0, 0.0);
+            let mut total = 0.0;
+            for op in &tp.ops {
+                if let Some(to) = op.end_point() {
+                    if matches!(op, Op::Cut { power, .. } if *power > 0.0) {
+                        total += (to - head).hypot();
+                    }
+                    head = to;
+                }
+            }
+            total
+        };
+        assert!(
+            (burned - 20.0).abs() < 1e-6,
+            "burned {burned}mm, expected 20"
+        );
+    }
+
+    #[test]
+    fn fill_and_line_does_the_fill_before_the_outline() {
+        // Cutting the outline first frees the part while the fill is still
+        // running, and it moves under the head.
+        let mut doc = fill_doc(vec![square_path(0.0, 0.0, 10.0)], 2.0);
+        doc.layer_mut(0).expect("layer 0").settings.mode = LayerMode::FillAndLine;
+        let tp = generate(&doc, &GenerateOptions::default()).expect("generates");
+
+        // The outline is the only thing that revisits the exact corner (0,0)
+        // travelling vertically; simpler and more robust is to check that the
+        // total includes both the fill sweep and the 40mm perimeter.
+        let fill_only = {
+            let mut d = doc.clone();
+            d.layer_mut(0).expect("layer 0").settings.mode = LayerMode::Fill;
+            generate(&d, &GenerateOptions::default())
+                .expect("generates")
+                .cut_distance()
+        };
+        assert!(
+            (tp.cut_distance() - (fill_only + 40.0)).abs() < 1e-6,
+            "expected fill + perimeter, got {}",
+            tp.cut_distance()
+        );
+
+        // And the perimeter must come last: the final cut op should close the
+        // outline at the starting corner.
+        let last_cut = tp
+            .ops
+            .iter()
+            .rev()
+            .find_map(|op| match op {
+                Op::Cut { to, power, .. } if *power > 0.0 => Some(*to),
+                _ => None,
+            })
+            .expect("has a cut");
+        // On the boundary of the 0..10 square: touching any of the four edges,
+        // not just the two through the origin.
+        let on_edge = [last_cut.x, 10.0 - last_cut.x, last_cut.y, 10.0 - last_cut.y]
+            .iter()
+            .any(|d| d.abs() < 1e-6);
+        assert!(
+            on_edge,
+            "last cut at {last_cut:?} should be on the perimeter"
+        );
+    }
+
+    #[test]
+    fn fill_angle_and_cross_hatch_reach_the_generator() {
+        let mut doc = fill_doc(vec![square_path(0.0, 0.0, 10.0)], 1.0);
+        let plain = generate(&doc, &GenerateOptions::default())
+            .expect("generates")
+            .cut_distance();
+
+        doc.layer_mut(0).expect("layer 0").settings.cross_hatch = true;
+        let hatched = generate(&doc, &GenerateOptions::default())
+            .expect("generates")
+            .cut_distance();
+
+        assert!(
+            (hatched - plain * 2.0).abs() < 1e-6,
+            "cross-hatch should double the sweep: {plain} -> {hatched}"
+        );
+    }
+
+    #[test]
+    fn fill_passes_repeat_the_whole_sweep() {
+        let mut doc = fill_doc(vec![square_path(0.0, 0.0, 10.0)], 1.0);
+        doc.layer_mut(0).expect("layer 0").settings.passes = 2;
+        let tp = generate(&doc, &GenerateOptions::default()).expect("generates");
+        assert!((tp.cut_distance() - 200.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn an_open_path_on_a_fill_layer_yields_nothing_to_burn() {
+        // Fill needs enclosed area. An open path has none, and generation must
+        // say so rather than emitting an empty job that looks like it worked.
+        let mut path = BezPath::new();
+        path.move_to(hburn_geom::Point::new(0.0, 0.0));
+        path.line_to(hburn_geom::Point::new(10.0, 0.0));
+
+        let doc = fill_doc(vec![path], 1.0);
+        assert_eq!(
+            generate(&doc, &GenerateOptions::default()),
+            Err(ToolpathError::NothingToCut)
         );
     }
 

@@ -8,5 +8,9 @@ description = "Image adjustment, dithering and scanline generation for Hburn"
 
 [dependencies]
 hburn-geom.workspace = true
+hburn-doc.workspace = true
+image.workspace = true
+rayon.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 log.workspace = true

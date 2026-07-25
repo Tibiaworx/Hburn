@@ -38,7 +38,17 @@ impl LayerMode {
     /// visible instead of looking like missing functionality.
     #[must_use]
     pub fn is_implemented(self) -> bool {
-        matches!(self, Self::Line)
+        matches!(
+            self,
+            Self::Line | Self::Fill | Self::FillAndLine | Self::Image
+        )
+    }
+
+    /// Whether this mode sweeps scan lines, and so uses the interval, overscan
+    /// and bidirectional settings.
+    #[must_use]
+    pub fn is_scanned(self) -> bool {
+        matches!(self, Self::Fill | Self::FillAndLine | Self::Image)
     }
 
     #[must_use]
@@ -81,6 +91,80 @@ pub struct CutSettings {
     pub kerf: f64,
     /// Lower numbers cut first when ordering by priority.
     pub priority: u32,
+
+    // --- fill and image settings ---
+    /// Distance between scan lines, in millimetres.
+    ///
+    /// The ideal value produces lines that just touch without overlapping.
+    /// See also [`CutSettings::lines_per_inch`].
+    pub interval: f64,
+    /// Fill direction in radians, counter-clockwise from the X axis.
+    pub fill_angle: f64,
+    /// Extra travel at each end of a scan line, in millimetres, run with the
+    /// laser off so the head is already at speed when it reaches the material.
+    pub overscan: f64,
+    /// Burn on both the forward and return sweep.
+    pub bidirectional: bool,
+    /// Run a second fill pass rotated 90 degrees.
+    pub cross_hatch: bool,
+    /// How image pixels are reduced to laser power.
+    pub dither: DitherMode,
+}
+
+/// How a greyscale image is turned into laser output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum DitherMode {
+    /// Modulate power continuously with pixel brightness.
+    ///
+    /// The right choice for materials with real tonal range — anodised
+    /// aluminium, painted steel, slate. On wood, where the response is sharply
+    /// non-linear, it tends to look muddy and a dither reads better.
+    #[default]
+    Grayscale,
+    /// Hard cut at 50%: on or off.
+    Threshold,
+    /// Ordered 8x8 Bayer matrix. Fast and regular; the crosshatch texture is
+    /// visible but predictable.
+    Ordered,
+    /// Floyd-Steinberg error diffusion. The usual default for photographs.
+    FloydSteinberg,
+    /// Jarvis-Judice-Ninke. Diffuses over a wider area than Floyd-Steinberg —
+    /// smoother gradients, slightly softer detail.
+    Jarvis,
+    /// Stucki. Similar reach to Jarvis with more contrast.
+    Stucki,
+    /// Atkinson. Diffuses only part of the error, giving higher contrast and
+    /// cleaner whites. Suits engraving where faint dots would not fire anyway.
+    Atkinson,
+}
+
+impl DitherMode {
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Grayscale => "Grayscale",
+            Self::Threshold => "Threshold",
+            Self::Ordered => "Ordered",
+            Self::FloydSteinberg => "Floyd-Steinberg",
+            Self::Jarvis => "Jarvis",
+            Self::Stucki => "Stucki",
+            Self::Atkinson => "Atkinson",
+        }
+    }
+
+    /// Every mode, for UI dropdowns.
+    #[must_use]
+    pub fn all() -> [Self; 7] {
+        [
+            Self::Grayscale,
+            Self::Threshold,
+            Self::Ordered,
+            Self::FloydSteinberg,
+            Self::Jarvis,
+            Self::Stucki,
+            Self::Atkinson,
+        ]
+    }
 }
 
 impl Default for CutSettings {
@@ -100,6 +184,15 @@ impl Default for CutSettings {
             z_step: 0.0,
             kerf: 0.0,
             priority: 0,
+            // 0.1mm ≈ 254 lines per inch: a sane starting density for a diode
+            // laser's spot, fine enough to look continuous without doubling the
+            // job time for no visible gain.
+            interval: 0.1,
+            fill_angle: 0.0,
+            overscan: 2.0,
+            bidirectional: true,
+            cross_hatch: false,
+            dither: DitherMode::default(),
         }
     }
 }
@@ -127,8 +220,42 @@ impl CutSettings {
                 *v = 0.0;
             }
         }
+
+        // Below ~5 microns the scan line count explodes with no physical
+        // benefit — no laser this targets has a spot that fine.
+        if !self.interval.is_finite() || self.interval <= 0.0 {
+            self.interval = 0.1;
+        }
+        self.interval = self.interval.max(0.005);
+        if !self.fill_angle.is_finite() {
+            self.fill_angle = 0.0;
+        }
+        if !self.overscan.is_finite() || self.overscan < 0.0 {
+            self.overscan = 0.0;
+        }
+    }
+
+    /// Scan density expressed as lines per inch, which is how engraving
+    /// resolution is usually quoted.
+    #[must_use]
+    pub fn lines_per_inch(&self) -> f64 {
+        if self.interval > 0.0 {
+            MM_PER_INCH / self.interval
+        } else {
+            0.0
+        }
+    }
+
+    /// Set the scan density from a lines-per-inch figure.
+    pub fn set_lines_per_inch(&mut self, lpi: f64) {
+        if lpi.is_finite() && lpi > 0.0 {
+            self.interval = (MM_PER_INCH / lpi).max(0.005);
+        }
     }
 }
+
+/// Millimetres per inch, for the LPI conversion.
+const MM_PER_INCH: f64 = 25.4;
 
 fn clamp01(v: f64) -> f64 {
     if v.is_finite() {
@@ -310,9 +437,57 @@ mod tests {
     }
 
     #[test]
-    fn only_line_mode_is_implemented_so_far() {
-        assert!(LayerMode::Line.is_implemented());
-        assert!(!LayerMode::Fill.is_implemented());
-        assert!(!LayerMode::Image.is_implemented());
+    fn offset_fill_is_the_only_mode_still_unimplemented() {
+        for mode in [
+            LayerMode::Line,
+            LayerMode::Fill,
+            LayerMode::FillAndLine,
+            LayerMode::Image,
+        ] {
+            assert!(
+                mode.is_implemented(),
+                "{} should be implemented",
+                mode.label()
+            );
+        }
+        assert!(!LayerMode::OffsetFill.is_implemented());
+    }
+
+    #[test]
+    fn scanned_modes_are_the_ones_that_use_interval() {
+        assert!(!LayerMode::Line.is_scanned());
+        assert!(LayerMode::Fill.is_scanned());
+        assert!(LayerMode::FillAndLine.is_scanned());
+        assert!(LayerMode::Image.is_scanned());
+    }
+
+    #[test]
+    fn lines_per_inch_round_trips_with_interval() {
+        let mut s = CutSettings::default();
+        s.set_lines_per_inch(254.0);
+        assert!((s.interval - 0.1).abs() < 1e-9, "interval {}", s.interval);
+        assert!((s.lines_per_inch() - 254.0).abs() < 1e-6);
+
+        // A nonsense LPI must not produce an interval that hangs the filler.
+        s.set_lines_per_inch(0.0);
+        assert!((s.interval - 0.1).abs() < 1e-9, "unchanged by bad input");
+        s.set_lines_per_inch(f64::INFINITY);
+        assert!(s.interval >= 0.005);
+    }
+
+    #[test]
+    fn sanitize_floors_the_scan_interval() {
+        // A one-nanometre interval would try to allocate millions of scan lines
+        // for no physical benefit.
+        let mut s = CutSettings {
+            interval: 1e-9,
+            overscan: -4.0,
+            fill_angle: f64::NAN,
+            ..Default::default()
+        };
+        s.sanitize();
+        assert!(s.interval >= 0.005, "interval {}", s.interval);
+        assert_eq!(s.overscan, 0.0);
+        assert_eq!(s.fill_angle, 0.0);
     }
 }
