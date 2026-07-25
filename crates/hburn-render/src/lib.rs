@@ -26,7 +26,8 @@ pub use bed::{CanvasTheme, build_bed, nice_grid_spacing};
 pub use camera::{Camera, CameraUniform, MAX_PX_PER_MM, MIN_PX_PER_MM};
 pub use line_batch::{LineBatch, Vertex};
 pub use overlay::{
-    BAND_COLOR, HEAD_COLOR, SELECTION_COLOR, TRAVEL_COLOR, build_band, build_document,
-    build_head_marker, build_job_bounds, build_move_marker, build_selection, build_toolpath,
+    BAND_COLOR, GUIDE_COLOR, HEAD_COLOR, SELECTION_COLOR, TRAVEL_COLOR, build_band, build_document,
+    build_guides, build_head_marker, build_job_bounds, build_move_marker, build_selection,
+    build_toolpath,
 };
 pub use scene::SceneRenderer;

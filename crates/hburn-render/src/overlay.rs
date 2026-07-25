@@ -140,6 +140,22 @@ pub fn build_band(batch: &mut LineBatch, rect: Rect) {
     batch.rect(rect, BAND_COLOR);
 }
 
+/// Colour for snap guides.
+///
+/// Deliberately not the selection blue: a guide is a transient hint about
+/// something the shape has latched onto, not part of the selection itself.
+pub const GUIDE_COLOR: [f32; 4] = [1.00, 0.35, 0.75, 0.80];
+
+/// Draw the alignment guides for a drag that has latched onto a target.
+///
+/// Without these a snap is indistinguishable from a jerky mouse — the user
+/// needs to see *why* the shape stopped where it did.
+pub fn build_guides(batch: &mut LineBatch, guides: &[(Point, Point)]) {
+    for &(from, to) in guides {
+        batch.line(from, to, GUIDE_COLOR);
+    }
+}
+
 /// Half-width of the move marker, in screen pixels.
 ///
 /// Larger than a scale handle: it is the control reached for most often, and

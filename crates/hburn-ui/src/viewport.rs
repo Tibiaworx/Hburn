@@ -32,6 +32,12 @@ pub struct CanvasState<'a> {
 /// than a lurch.
 const ZOOM_PER_SCROLL_UNIT: f64 = 0.0015;
 
+/// How far a snap guide extends past the selection box, in screen pixels.
+///
+/// In pixels rather than millimetres so the guide reads the same at any zoom
+/// instead of shrinking to nothing when you zoom out.
+const GUIDE_OVERHANG_PX: f64 = 40.0;
+
 /// Canvas state owned by the app and persisted across frames.
 pub struct Viewport {
     pub camera: Camera,
@@ -46,6 +52,9 @@ pub struct Viewport {
     batch: LineBatch,
     /// Adjusted image pixels, recomputed only when adjustments change.
     images: crate::image_cache::ImageCache,
+    /// Last frame's snap targets, kept so the guides can be drawn from the same
+    /// set the drag was actually snapped against.
+    snap_targets: crate::snap::SnapTargets,
 }
 
 impl Default for Viewport {
@@ -60,6 +69,7 @@ impl Default for Viewport {
             last_vertex_count: 0,
             batch: LineBatch::new(),
             images: crate::image_cache::ImageCache::new(),
+            snap_targets: crate::snap::SnapTargets::default(),
         }
     }
 }
@@ -195,6 +205,23 @@ impl Viewport {
             crate::tool::Handle::Move.position(bounds, offset),
             self.camera.px_per_mm,
         );
+
+        // Only during a drag: a permanently-lit guide wherever a shape happens
+        // to line up would be noise, and the question the guide answers — "why
+        // did it stop there?" — is only asked while dragging.
+        if state.tool.is_dragging() && state.snap.enabled {
+            // Half a screen pixel: a snapped edge sits exactly on its target,
+            // so this only has to absorb floating-point dust. Anything looser
+            // lights guides for edges that merely happen to be nearby.
+            let tolerance = 0.5 / self.camera.px_per_mm;
+            let guides = crate::snap::active_guides(
+                bounds,
+                &self.snap_targets,
+                tolerance,
+                GUIDE_OVERHANG_PX / self.camera.px_per_mm,
+            );
+            hburn_render::build_guides(&mut self.batch, &guides);
+        }
     }
 
     /// Route pointer events to the active tool.
@@ -304,6 +331,7 @@ impl Viewport {
             }
         }
 
+        self.snap_targets = targets;
         actions
     }
 

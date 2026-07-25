@@ -448,8 +448,31 @@ impl SelectTool {
                 start_bounds,
                 applied,
             } => {
-                let desired =
-                    Self::scale_transform(*handle, *start_bounds, ctx.world, ctx.modifiers);
+                // The dragged edge follows the pointer, so snapping the pointer
+                // is what puts the edge on the target. Only the axes this
+                // handle actually scales: the East handle ignores Y entirely,
+                // and snapping it would move nothing while looking like a bug.
+                let mut world = ctx.world;
+                if !ctx.modifiers.ctrl {
+                    let (scales_x, scales_y) = handle.axes();
+                    if scales_x {
+                        world.x = crate::snap::snap_coordinate(
+                            world.x,
+                            &ctx.snap_targets.xs,
+                            ctx.snap,
+                            ctx.px_per_mm,
+                        );
+                    }
+                    if scales_y {
+                        world.y = crate::snap::snap_coordinate(
+                            world.y,
+                            &ctx.snap_targets.ys,
+                            ctx.snap,
+                            ctx.px_per_mm,
+                        );
+                    }
+                }
+                let desired = Self::scale_transform(*handle, *start_bounds, world, ctx.modifiers);
                 Self::step(ctx.selection.ids().to_vec(), applied, desired)
                     .map(|e| vec![ToolAction::Edit(e)])
                     .unwrap_or_default()
@@ -862,6 +885,56 @@ mod tests {
             (h.bounds_of(a).x0 - 200.0).abs() < 1e-9,
             "snap residue carried out of the zone: {:?}",
             h.bounds_of(a)
+        );
+    }
+
+    #[test]
+    fn dragging_a_handle_snaps_the_edge_it_moves() {
+        let (doc, a, _) = doc_with_two();
+        let mut h = Harness::new(doc);
+        h.selection.set(vec![a]);
+        let mut h = h.with_shape_snapping();
+
+        // Drag a's East handle out to 48.5 — 1.5mm short of b's left edge.
+        let bounds = h.bounds_of(a);
+        let grab = Handle::East.position(bounds, 0.0);
+        h.run(grab, PLAIN, Phase::Down);
+        h.run(Point::new(48.5, grab.y), PLAIN, Phase::Move);
+        h.run(Point::new(48.5, grab.y), PLAIN, Phase::Up);
+
+        assert!(
+            (h.bounds_of(a).x1 - 50.0).abs() < 1e-9,
+            "resize did not snap: {:?}",
+            h.bounds_of(a)
+        );
+        // The anchored edge must not have moved: a resize is not a move.
+        assert!(
+            (h.bounds_of(a).x0 - 0.0).abs() < 1e-9,
+            "anchor drifted: {:?}",
+            h.bounds_of(a)
+        );
+    }
+
+    #[test]
+    fn a_side_handle_ignores_the_axis_it_does_not_scale() {
+        // The East handle only moves X. Snapping its Y would change nothing
+        // while still consuming the drag, which reads as a stuck handle.
+        let (doc, a, _) = doc_with_two();
+        let mut h = Harness::new(doc);
+        h.selection.set(vec![a]);
+        let mut h = h.with_shape_snapping();
+        let before = h.bounds_of(a);
+
+        let grab = Handle::East.position(before, 0.0);
+        // Pointer well off in Y, close to b's y1 = 20.
+        h.run(grab, PLAIN, Phase::Down);
+        h.run(Point::new(40.0, 18.5), PLAIN, Phase::Move);
+        h.run(Point::new(40.0, 18.5), PLAIN, Phase::Up);
+
+        let after = h.bounds_of(a);
+        assert!(
+            (after.y0 - before.y0).abs() < 1e-9 && (after.y1 - before.y1).abs() < 1e-9,
+            "East handle changed height: {before:?} -> {after:?}"
         );
     }
 

@@ -189,8 +189,19 @@ fn best_adjustment(
 ///
 /// Without feedback a snap is indistinguishable from a jerky mouse — the user
 /// needs to see *why* the shape stopped where it did.
+///
+/// `tolerance` is how close counts as latched — small, since a snapped edge sits
+/// exactly on its target and only floating-point dust separates them.
+/// `overhang` is how far the line extends past the box, which is a matter of
+/// legibility and unrelated to the match: a guide that stopped at the box edge
+/// would be invisible against the selection outline.
 #[must_use]
-pub fn active_guides(bounds: Rect, targets: &SnapTargets, tolerance: f64) -> Vec<(Point, Point)> {
+pub fn active_guides(
+    bounds: Rect,
+    targets: &SnapTargets,
+    tolerance: f64,
+    overhang: f64,
+) -> Vec<(Point, Point)> {
     let mut guides = Vec::new();
     let probes_x = [bounds.x0, bounds.center().x, bounds.x1];
     let probes_y = [bounds.y0, bounds.center().y, bounds.y1];
@@ -198,16 +209,16 @@ pub fn active_guides(bounds: Rect, targets: &SnapTargets, tolerance: f64) -> Vec
     for &x in &targets.xs {
         if probes_x.iter().any(|p| (p - x).abs() <= tolerance) {
             guides.push((
-                Point::new(x, bounds.y0 - tolerance * 20.0),
-                Point::new(x, bounds.y1 + tolerance * 20.0),
+                Point::new(x, bounds.y0 - overhang),
+                Point::new(x, bounds.y1 + overhang),
             ));
         }
     }
     for &y in &targets.ys {
         if probes_y.iter().any(|p| (p - y).abs() <= tolerance) {
             guides.push((
-                Point::new(bounds.x0 - tolerance * 20.0, y),
-                Point::new(bounds.x1 + tolerance * 20.0, y),
+                Point::new(bounds.x0 - overhang, y),
+                Point::new(bounds.x1 + overhang, y),
             ));
         }
     }
@@ -391,7 +402,7 @@ mod tests {
         let targets = SnapTargets::build(&Document::new(), &Selection::new(), bed(), &settings());
         // Flush against the bed's left edge.
         let bounds = Rect::new(0.0, 10.0, 20.0, 30.0);
-        let guides = active_guides(bounds, &targets, 0.01);
+        let guides = active_guides(bounds, &targets, 0.01, 5.0);
 
         assert!(!guides.is_empty(), "no guide for a flush edge");
         assert!(
@@ -406,6 +417,27 @@ mod tests {
     fn nothing_latched_means_no_guides() {
         let targets = SnapTargets::build(&Document::new(), &Selection::new(), bed(), &settings());
         let bounds = Rect::new(133.0, 77.0, 153.0, 97.0);
-        assert!(active_guides(bounds, &targets, 0.01).is_empty());
+        assert!(active_guides(bounds, &targets, 0.01, 5.0).is_empty());
+    }
+
+    #[test]
+    fn a_guide_extends_past_the_box_it_belongs_to() {
+        // A guide that stopped at the selection's own edge would be hidden
+        // under the selection outline and communicate nothing.
+        let targets = SnapTargets::build(&Document::new(), &Selection::new(), bed(), &settings());
+        let bounds = Rect::new(0.0, 10.0, 20.0, 30.0);
+        let overhang = 5.0;
+
+        let vertical = active_guides(bounds, &targets, 0.01, overhang)
+            .into_iter()
+            .find(|(a, b)| (a.x - 0.0).abs() < 1e-9 && (b.x - 0.0).abs() < 1e-9)
+            .expect("vertical guide at x=0");
+
+        let (low, high) = (
+            vertical.0.y.min(vertical.1.y),
+            vertical.0.y.max(vertical.1.y),
+        );
+        assert!((low - (bounds.y0 - overhang)).abs() < 1e-9, "{low}");
+        assert!((high - (bounds.y1 + overhang)).abs() < 1e-9, "{high}");
     }
 }
