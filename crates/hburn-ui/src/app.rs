@@ -8,7 +8,7 @@ use crate::layers::LayersPanel;
 use crate::viewport::Viewport;
 use egui_dock::{DockArea, DockState, NodeIndex};
 use hburn_device::MachineStatus;
-use hburn_doc::Document;
+use hburn_doc::{Document, History, TransformShapes};
 use hburn_geom::{Unit, Vec2};
 use hburn_import::SvgOptions;
 use hburn_render::SceneRenderer;
@@ -47,6 +47,7 @@ const PX_PER_MM_AT_100_PERCENT: f64 = 96.0 / 25.4;
 pub struct HburnApp {
     dock: DockState<Tab>,
     doc: Document,
+    history: History,
     viewport: Viewport,
     layers: LayersPanel,
     job: JobPanel,
@@ -98,6 +99,7 @@ impl HburnApp {
         Self {
             dock,
             doc: Document::new(),
+            history: History::new(),
             viewport: Viewport::default(),
             layers: LayersPanel::default(),
             job: JobPanel::default(),
@@ -161,16 +163,104 @@ impl HburnApp {
                 // artwork comes from the file.
                 doc.meta = self.doc.meta.clone();
                 self.doc = doc;
+                // History describes edits to the document that just went away.
+                self.history.clear();
                 self.job.invalidate();
                 self.job.progress = None;
                 self.needs_fit = true;
                 log::info!("imported {}", path.display());
+
+                if self.doc.exceeds_bed() {
+                    let hint = self.origin_offset().map_or_else(
+                        || "artwork extends beyond the bed".to_string(),
+                        |(dx, dy)| {
+                            format!(
+                                "artwork extends beyond the bed — Edit ▸ Move to bed origin \
+                                 would shift it by {dx:.1}, {dy:.1} mm"
+                            )
+                        },
+                    );
+                    self.console.push_notice_error(hint);
+                }
             }
             Err(e) => {
                 log::error!("import failed: {e}");
                 self.console
                     .push_notice_error(format!("import failed: {e}"));
             }
+        }
+    }
+
+    /// Translation that would put the artwork's lower-left corner on the bed
+    /// origin, or `None` if it is already there or the document is empty.
+    fn origin_offset(&self) -> Option<(f64, f64)> {
+        let bounds = self.doc.bounds()?;
+        let (dx, dy) = (-bounds.x0, -bounds.y0);
+        (dx.abs() > 1e-6 || dy.abs() > 1e-6).then_some((dx, dy))
+    }
+
+    /// Translate every shape, recorded so it can be undone.
+    fn move_all(&mut self, dx: f64, dy: f64) {
+        let ids: Vec<_> = self.doc.iter().map(|(id, _)| id).collect();
+        if ids.is_empty() {
+            return;
+        }
+        self.history.push(
+            &mut self.doc,
+            Box::new(TransformShapes::translate(ids, dx, dy)),
+        );
+        self.after_edit();
+    }
+
+    fn undo(&mut self) {
+        if self.history.undo(&mut self.doc) {
+            self.after_edit();
+        }
+    }
+
+    fn redo(&mut self) {
+        if self.history.redo(&mut self.doc) {
+            self.after_edit();
+        }
+    }
+
+    /// Invalidate anything derived from the document.
+    ///
+    /// A generated toolpath that no longer matches the geometry is worse than
+    /// none: the preview would show a job that is not the one that would run.
+    fn after_edit(&mut self) {
+        self.job.invalidate();
+    }
+
+    /// Keyboard shortcuts that apply regardless of which panel has focus.
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        // Skip while a text field is active, or typing "z" into the console
+        // would undo instead.
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+
+        let (undo, redo) = ctx.input_mut(|i| {
+            (
+                i.consume_shortcut(&egui::KeyboardShortcut::new(
+                    egui::Modifiers::COMMAND,
+                    egui::Key::Z,
+                )),
+                i.consume_shortcut(&egui::KeyboardShortcut::new(
+                    egui::Modifiers::COMMAND,
+                    egui::Key::Y,
+                )) || i.consume_shortcut(&egui::KeyboardShortcut::new(
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                    egui::Key::Z,
+                )),
+            )
+        });
+
+        if undo {
+            self.undo();
+        }
+        if redo {
+            self.redo();
         }
     }
 
@@ -187,6 +277,53 @@ impl HburnApp {
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 });
+                ui.menu_button("Edit", |ui| {
+                    let undo = self
+                        .history
+                        .undo_label()
+                        .map_or_else(|| "Undo".to_string(), |l| format!("Undo {l}"));
+                    if ui
+                        .add_enabled(self.history.can_undo(), egui::Button::new(undo))
+                        .clicked()
+                    {
+                        self.undo();
+                        ui.close();
+                    }
+
+                    let redo = self
+                        .history
+                        .redo_label()
+                        .map_or_else(|| "Redo".to_string(), |l| format!("Redo {l}"));
+                    if ui
+                        .add_enabled(self.history.can_redo(), egui::Button::new(redo))
+                        .clicked()
+                    {
+                        self.redo();
+                        ui.close();
+                    }
+
+                    ui.separator();
+
+                    // Artwork routinely arrives partly in negative coordinates —
+                    // Inkscape places relative to its own page, not to a bed —
+                    // and GRBL answers that with a soft-limit alarm mid-cut or a
+                    // gantry crash. Until the move tool lands this is the way
+                    // out, so it belongs in the menu rather than in a tooltip.
+                    let offset = self.origin_offset();
+                    if ui
+                        .add_enabled(offset.is_some(), egui::Button::new("Move to bed origin"))
+                        .on_hover_text(
+                            "Shift everything so the lower-left corner of the artwork \
+                             sits at X0 Y0.",
+                        )
+                        .clicked()
+                        && let Some((dx, dy)) = offset
+                    {
+                        self.move_all(dx, dy);
+                        ui.close();
+                    }
+                });
+
                 ui.menu_button("View", |ui| {
                     if ui.button("Zoom to fit").clicked() {
                         self.needs_fit = true;
@@ -261,6 +398,7 @@ impl HburnApp {
 impl eframe::App for HburnApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.pump_device();
+        self.handle_shortcuts(ctx);
         if self.console.is_connected() {
             ctx.request_repaint_after(CONNECTED_REPAINT);
         }
