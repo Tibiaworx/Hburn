@@ -142,7 +142,10 @@ fn is_real_uart(port_name: &str) -> bool {
 /// scatters the numbers. Splitting the trailing digits off puts them in the
 /// order the operator expects to read them in.
 fn port_sort_key(port_name: &str) -> (String, u32) {
-    let digits = port_name.len() - port_name.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+    let digits = port_name.len()
+        - port_name
+            .trim_end_matches(|c: char| c.is_ascii_digit())
+            .len();
     let (stem, index) = port_name.split_at(port_name.len() - digits);
     (stem.to_string(), index.parse().unwrap_or(0))
 }

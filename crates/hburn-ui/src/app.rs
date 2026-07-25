@@ -504,6 +504,9 @@ impl HburnApp {
                 .filter_map(|f| f.path.clone())
                 .collect()
         });
+        if !dropped.is_empty() {
+            log::debug!("dropped files seen: {dropped:?}");
+        }
         // Only the first: importing replaces the document, so a multi-file drop
         // would leave whichever landed last and silently discard the rest.
         let Some(path) = dropped.into_iter().next() else {
