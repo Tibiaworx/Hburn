@@ -469,18 +469,50 @@ impl HburnApp {
         }
     }
 
-    /// Load an SVG, replacing the current document.
-    fn import_svg(&mut self) {
+    /// Load artwork, replacing the current document.
+    ///
+    /// One item for every format rather than one per format: the importer
+    /// already dispatches on extension, and a menu that offered SVG but not PNG
+    /// implied the raster pipeline did not exist.
+    fn import_artwork(&mut self) {
         if !self.confirm_discard("Importing") {
             return;
         }
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("SVG", &["svg"])
+            .add_filter("Artwork", hburn_import::SUPPORTED_EXTENSIONS)
+            .add_filter("Vector", &["svg"])
+            .add_filter(
+                "Images",
+                &["png", "jpg", "jpeg", "bmp", "gif", "webp", "tif", "tiff"],
+            )
             .pick_file()
         else {
             return;
         };
         self.import_path(&path);
+    }
+
+    /// Open or import anything dropped onto the window.
+    ///
+    /// Dragging a photo onto the canvas is how people expect to place one, and
+    /// it was the only obvious route that did nothing at all.
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped: Vec<std::path::PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        // Only the first: importing replaces the document, so a multi-file drop
+        // would leave whichever landed last and silently discard the rest.
+        let Some(path) = dropped.into_iter().next() else {
+            return;
+        };
+        if !self.confirm_discard("Opening a dropped file") {
+            return;
+        }
+        self.open_path(&path);
     }
 
     fn import_path(&mut self, path: &std::path::Path) {
@@ -804,9 +836,16 @@ impl HburnApp {
                         self.save_project_as();
                     }
                     ui.separator();
-                    if ui.button("Import SVG…").clicked() {
+                    if ui
+                        .button("Import artwork…")
+                        .on_hover_text(
+                            "SVG, or an image to engrave: PNG, JPEG, BMP, GIF, \
+                             WebP, TIFF. Dropping a file on the window works too.",
+                        )
+                        .clicked()
+                    {
                         ui.close();
-                        self.import_svg();
+                        self.import_artwork();
                     }
                     ui.separator();
                     if ui.button("Quit").clicked() {
@@ -950,6 +989,7 @@ impl eframe::App for HburnApp {
         crate::glyphs::check_once(ui.ctx());
         self.sync_title(ui.ctx());
         self.handle_close_request(ui.ctx());
+        self.handle_dropped_files(&ui.ctx().clone());
         self.menu_bar(ui);
         self.tool_options(ui);
         self.status_bar(ui);
