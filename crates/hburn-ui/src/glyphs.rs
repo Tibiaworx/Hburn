@@ -22,7 +22,12 @@ pub const USED: &[(char, &str)] = &[
     ('—', "em dash in status messages"),
     ('⌖', "home button in the jog pad"),
     ('⏷', "expanded layer disclosure"),
-    ('⏵', "collapsed layer disclosure, and the Run button"),
+    (
+        '⏵',
+        "collapsed layer disclosure, and the Run/Resume buttons",
+    ),
+    ('⏸', "Pause button"),
+    ('⏹', "Stop button"),
 ];
 
 /// Log any character the font cannot draw.

@@ -59,20 +59,34 @@ impl LayersPanel {
         let name = layer.name();
 
         ui.horizontal(|ui| {
-            let mut swatch = egui::Color32::from_rgb(
-                (layer.color[0] * 255.0) as u8,
-                (layer.color[1] * 255.0) as u8,
-                (layer.color[2] * 255.0) as u8,
-            );
-            // Near-black layer colours are invisible on a dark swatch.
-            let brightness = u32::from(swatch.r()) + u32::from(swatch.g()) + u32::from(swatch.b());
-            if brightness < 60 {
-                swatch = egui::Color32::from_rgb(90, 90, 90);
+            // The swatch is the colour picker. Layer colour is stored linear —
+            // it goes straight to the shader — while egui's picker works in
+            // sRGB bytes, so both directions go through the conversion rather
+            // than multiplying by 255 and hoping.
+            let linear = egui::Rgba::from_rgb(layer.color[0], layer.color[1], layer.color[2]);
+            let shown = egui::Color32::from(linear);
+            let mut rgb = [shown.r(), shown.g(), shown.b()];
+            if ui
+                .color_edit_button_srgb(&mut rgb)
+                .on_hover_text(
+                    "Colour on the canvas and in the preview. Cosmetic — it says \
+                     nothing to the machine.",
+                )
+                .changed()
+            {
+                let picked = egui::Rgba::from(egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+                layer.color = [picked.r(), picked.g(), picked.b(), layer.color[3]];
+                changed = true;
             }
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
-            ui.painter().rect_filled(rect, 2.0, swatch);
 
             ui.monospace(&name);
+
+            // Mode in the row, not just inside the expander: Fill and Line are
+            // wildly different amounts of machine time, and which one a layer
+            // is set to should not need a click to find out.
+            if !is_tool {
+                ui.weak(layer.settings.mode.label());
+            }
 
             // Tool layers cannot output at all, so the checkbox is disabled
             // rather than silently ignored.

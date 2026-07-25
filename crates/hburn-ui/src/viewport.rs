@@ -138,6 +138,7 @@ impl Viewport {
                     state.doc,
                     state.preview_limit,
                     state.show_travels,
+                    &self.theme,
                 );
                 // Only mark the head while scrubbing; at full extent it would
                 // just sit on the last vertex and add noise.
@@ -148,7 +149,12 @@ impl Viewport {
                 }
             }
             None => {
-                hburn_render::build_document(&mut self.batch, state.doc, self.camera.px_per_mm);
+                hburn_render::build_document(
+                    &mut self.batch,
+                    state.doc,
+                    self.camera.px_per_mm,
+                    &self.theme,
+                );
                 self.draw_selection(state);
             }
         }

@@ -11,14 +11,80 @@ pub const TRAVEL_COLOR: [f32; 4] = [0.85, 0.25, 0.25, 0.55];
 /// Colour for the simulated head position marker.
 pub const HEAD_COLOR: [f32; 4] = [1.0, 1.0, 1.0, 0.9];
 
+/// Smallest luminance gap between a drawn colour and the background.
+///
+/// Below this the line is technically drawn and practically invisible.
+const MIN_CONTRAST: f32 = 0.14;
+
+/// Perceived brightness of a linear RGB colour.
+fn luminance(c: [f32; 4]) -> f32 {
+    0.2126f32.mul_add(c[0], 0.7152f32.mul_add(c[1], 0.0722 * c[2]))
+}
+
+/// Nudge a colour until it can be seen against `background`, keeping its hue.
+///
+/// The alternative — swapping an unreadable colour for a fixed readable one —
+/// makes the layer colour picker a liar: choose black, get blue. Mixing toward
+/// white or away from it keeps the colour recognisably the one that was picked,
+/// and because luminance is linear in the mix the amount needed is exact rather
+/// than iterated.
+#[must_use]
+pub fn legible(color: [f32; 4], background: [f32; 4]) -> [f32; 4] {
+    let backdrop = luminance(background);
+    let l = luminance(color);
+    if (l - backdrop).abs() >= MIN_CONTRAST {
+        return color;
+    }
+
+    // Move away from the background, not toward a fixed end: on a mid-grey
+    // backdrop either direction may be the one with room.
+    let (target, toward_white) = if backdrop < 0.5 {
+        (backdrop + MIN_CONTRAST, true)
+    } else {
+        (backdrop - MIN_CONTRAST, false)
+    };
+
+    let t = if toward_white {
+        if l >= 1.0 {
+            return color;
+        }
+        ((target - l) / (1.0 - l)).clamp(0.0, 1.0)
+    } else {
+        if l <= 0.0 {
+            return color;
+        }
+        (1.0 - target / l).clamp(0.0, 1.0)
+    };
+
+    let mix = |c: f32| {
+        if toward_white {
+            (1.0 - c).mul_add(t, c)
+        } else {
+            c * (1.0 - t)
+        }
+    };
+    [mix(color[0]), mix(color[1]), mix(color[2]), color[3]]
+}
+
 /// Append every visible shape in the document, coloured by its layer.
 ///
 /// Flattening uses the *render* tolerance derived from the current zoom, not
 /// the machine tolerance: at 10% zoom a curve needs a fraction of the segments,
 /// and using the machine tolerance here would tessellate detail the display
 /// cannot resolve.
-pub fn build_document(batch: &mut LineBatch, doc: &Document, px_per_mm: f64) {
+pub fn build_document(
+    batch: &mut LineBatch,
+    doc: &Document,
+    px_per_mm: f64,
+    theme: &crate::CanvasTheme,
+) {
     let tolerance = render_tolerance(px_per_mm);
+
+    // Contours of filled layers, gathered as we go. Fill has to be computed per
+    // *layer* rather than per shape: a letter O is an outer contour and an inner
+    // one, and filling each on its own would fill in the hole.
+    let mut filled: std::collections::BTreeMap<u8, Vec<hburn_geom::Polyline>> =
+        std::collections::BTreeMap::new();
 
     for (_, shape) in doc.iter() {
         if !shape.visible {
@@ -33,15 +99,110 @@ pub fn build_document(batch: &mut LineBatch, doc: &Document, px_per_mm: f64) {
 
         // Dim layers that will not be sent to the machine, so what is armed to
         // cut is obvious at a glance.
-        let mut color = layer.color;
+        let mut color = legible(layer.color, theme.background);
         if !layer.should_output() {
             color[3] *= 0.35;
         }
 
-        for poly in flatten_bezpath(&shape.world_path(), tolerance) {
-            batch.polyline(&poly, color);
+        let contours = flatten_bezpath(&shape.world_path(), tolerance);
+        for poly in &contours {
+            batch.polyline(poly, color);
+        }
+
+        // Images already draw as textures; hatching them would say nothing the
+        // picture does not.
+        if matches!(
+            layer.settings.mode,
+            hburn_doc::LayerMode::Fill | hburn_doc::LayerMode::FillAndLine
+        ) && !shape.is_image()
+        {
+            // Moved, not cloned: this runs for every filled shape every frame.
+            filled.entry(shape.layer).or_default().extend(contours);
         }
     }
+
+    for (index, contours) in filled {
+        let Some(layer) = doc.layer(index) else {
+            continue;
+        };
+        build_fill_hint(batch, &contours, layer, px_per_mm, theme);
+    }
+}
+
+/// Shortest on-screen gap between hatch lines, in pixels.
+///
+/// Below this the hatch stops reading as separate lines and turns into a solid
+/// wash — which would hide the outline it is meant to sit behind.
+const HATCH_MIN_PX: f64 = 7.0;
+
+/// Ceiling on hatch lines drawn for one layer.
+///
+/// A 300mm fill at a 0.1mm interval is 3000 lines *per layer*, rebuilt every
+/// frame. The interval is coarsened until the count fits rather than the list
+/// being truncated, because a half-drawn hatch would read as a half-filled
+/// shape.
+const MAX_HATCH_LINES: f64 = 600.0;
+
+/// Draw a sparse hatch inside filled shapes, so Fill does not look like Line.
+///
+/// Deliberately *not* the real scan lines: at a 0.1mm interval those are far too
+/// dense to draw or to see. This is an indication that the area will be swept,
+/// drawn at the layer's fill angle so the direction and cross-hatching are
+/// visible too. Zoom in far enough and the hint converges on the real spacing,
+/// because the interval only ever coarsens.
+fn build_fill_hint(
+    batch: &mut LineBatch,
+    contours: &[hburn_geom::Polyline],
+    layer: &hburn_doc::Layer,
+    px_per_mm: f64,
+    theme: &crate::CanvasTheme,
+) {
+    if contours.is_empty() || px_per_mm <= 0.0 {
+        return;
+    }
+
+    let settings = &layer.settings;
+    let mut interval = settings.interval.max(HATCH_MIN_PX / px_per_mm);
+
+    // Coarsen further if the shape is large enough that even that many lines
+    // would swamp the frame.
+    if let Some(extent) = contours_extent(contours) {
+        let lines = extent / interval;
+        if lines > MAX_HATCH_LINES {
+            interval = extent / MAX_HATCH_LINES;
+        }
+    }
+
+    let options = hburn_toolpath::FillOptions {
+        interval,
+        angle: settings.fill_angle,
+        // No overscan: lead-ins are a machine concern, and drawing them here
+        // would show the hatch spilling outside the shape.
+        overscan: 0.0,
+        bidirectional: settings.bidirectional,
+        cross_hatch: settings.cross_hatch,
+    };
+
+    let mut color = legible(layer.color, theme.background);
+    // Behind the outline rather than competing with it: the hatch says "this
+    // area gets swept", the outline still says where the shape is.
+    color[3] *= if layer.should_output() { 0.40 } else { 0.15 };
+
+    for span in hburn_toolpath::generate_fill(contours, &options) {
+        batch.line(span.start, span.end, color);
+    }
+}
+
+/// Longest side of the contours' bounding box, or `None` if there is nothing.
+fn contours_extent(contours: &[hburn_geom::Polyline]) -> Option<f64> {
+    let mut bounds: Option<Rect> = None;
+    for contour in contours {
+        for p in &contour.points {
+            let point = Rect::new(p.x, p.y, p.x, p.y);
+            bounds = Some(bounds.map_or(point, |b: Rect| b.union(point)));
+        }
+    }
+    bounds.map(|b| b.width().max(b.height()))
 }
 
 /// Append a toolpath: cuts in their layer colour, travels in red.
@@ -54,6 +215,7 @@ pub fn build_toolpath(
     doc: &Document,
     up_to: Option<usize>,
     show_travels: bool,
+    theme: &crate::CanvasTheme,
 ) -> Option<Point> {
     let limit = up_to.unwrap_or(toolpath.ops.len()).min(toolpath.ops.len());
     let mut head = Point::new(0.0, 0.0);
@@ -63,12 +225,7 @@ pub fn build_toolpath(
         match op {
             Op::LayerMark { layer, .. } => {
                 if let Some(l) = doc.layer(*layer) {
-                    color = l.color;
-                    // Cut lines must read clearly against the bed even when the
-                    // layer colour is near-black, which layer 0 is by default.
-                    if color[0] + color[1] + color[2] < 0.4 {
-                        color = [0.30, 0.65, 1.0, 1.0];
-                    }
+                    color = legible(l.color, theme.background);
                 }
             }
             Op::Rapid { to } => {
@@ -205,6 +362,7 @@ pub fn build_job_bounds(batch: &mut LineBatch, toolpath: &Toolpath, color: [f32;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::CanvasTheme;
     use hburn_doc::Shape;
     use hburn_geom::Shape as _;
     use hburn_toolpath::{GenerateOptions, generate};
@@ -221,7 +379,7 @@ mod tests {
     #[test]
     fn document_geometry_is_emitted() {
         let mut batch = LineBatch::new();
-        build_document(&mut batch, &doc_with_square(), 4.0);
+        build_document(&mut batch, &doc_with_square(), 4.0, &CanvasTheme::dark());
         assert_eq!(batch.len(), 8, "4 sides of a square");
     }
 
@@ -232,13 +390,13 @@ mod tests {
         doc.get_mut(id).expect("shape").visible = false;
 
         let mut batch = LineBatch::new();
-        build_document(&mut batch, &doc, 4.0);
+        build_document(&mut batch, &doc, 4.0, &CanvasTheme::dark());
         assert!(batch.is_empty());
 
         doc.get_mut(id).expect("shape").visible = true;
         doc.layer_mut(0).expect("layer").visible = false;
         batch.clear();
-        build_document(&mut batch, &doc, 4.0);
+        build_document(&mut batch, &doc, 4.0, &CanvasTheme::dark());
         assert!(batch.is_empty());
     }
 
@@ -250,9 +408,174 @@ mod tests {
         doc.layer_mut(0).expect("layer").output = false;
 
         let mut batch = LineBatch::new();
-        build_document(&mut batch, &doc, 4.0);
+        build_document(&mut batch, &doc, 4.0, &CanvasTheme::dark());
         assert_eq!(batch.len(), 8, "geometry should still be visible");
         assert!(batch.vertices[0].color[3] < 1.0, "should be dimmed");
+    }
+
+    /// Set a layer's mode, so a test can compare Line against Fill.
+    fn set_mode(doc: &mut Document, index: u8, mode: hburn_doc::LayerMode) {
+        doc.layer_mut(index).expect("layer").settings.mode = mode;
+    }
+
+    #[test]
+    fn a_filled_layer_is_hatched_and_a_line_layer_is_not() {
+        // The whole point: Fill and Line must not look identical on the canvas.
+        let mut doc = doc_with_square();
+
+        let mut line = LineBatch::new();
+        build_document(&mut line, &doc, 4.0, &CanvasTheme::dark());
+
+        set_mode(&mut doc, 0, hburn_doc::LayerMode::Fill);
+        let mut fill = LineBatch::new();
+        build_document(&mut fill, &doc, 4.0, &CanvasTheme::dark());
+
+        assert!(
+            fill.len() > line.len(),
+            "fill drew {} vertices, line drew {}",
+            fill.len(),
+            line.len()
+        );
+    }
+
+    #[test]
+    fn fill_and_line_is_hatched_too() {
+        let mut doc = doc_with_square();
+        let mut line = LineBatch::new();
+        build_document(&mut line, &doc, 4.0, &CanvasTheme::dark());
+
+        set_mode(&mut doc, 0, hburn_doc::LayerMode::FillAndLine);
+        let mut fill = LineBatch::new();
+        build_document(&mut fill, &doc, 4.0, &CanvasTheme::dark());
+
+        assert!(fill.len() > line.len());
+    }
+
+    #[test]
+    fn a_hole_is_not_hatched() {
+        // The reason the hatch is computed per layer rather than per shape. A
+        // letter O is two contours; filling each on its own fills in the hole,
+        // and the preview would then be lying about what gets burned.
+        let mut doc = Document::new();
+        doc.add(Shape::path(
+            hburn_geom::Circle::new(Point::new(50.0, 50.0), 20.0).to_path(MACHINE_TOLERANCE_MM),
+        ));
+        doc.add(Shape::path(
+            hburn_geom::Circle::new(Point::new(50.0, 50.0), 10.0).to_path(MACHINE_TOLERANCE_MM),
+        ));
+        doc.layer_mut(0).expect("layer 0").output = true;
+        set_mode(&mut doc, 0, hburn_doc::LayerMode::Fill);
+
+        let mut batch = LineBatch::new();
+        build_document(&mut batch, &doc, 4.0, &CanvasTheme::dark());
+
+        // Scan the row through the centre: any hatch segment crossing the
+        // middle of the hole means the hole got filled.
+        let crossing_the_hole = batch
+            .vertices
+            .chunks_exact(2)
+            .filter(|pair| {
+                let (a, b) = (pair[0].position, pair[1].position);
+                // Horizontal segments only — the outline's own verticals are
+                // not hatch.
+                (a[1] - b[1]).abs() < 0.01
+                    && (a[1] - 50.0).abs() < 2.0
+                    && a[0].min(b[0]) < 48.0
+                    && a[0].max(b[0]) > 52.0
+            })
+            .count();
+
+        assert_eq!(crossing_the_hole, 0, "hatched straight through the hole");
+    }
+
+    #[test]
+    fn the_hatch_stays_bounded_when_zoomed_out() {
+        // A 0.1mm interval over 300mm is 3000 lines per layer, every frame.
+        let mut doc = Document::new();
+        doc.add(Shape::path(
+            Rect::new(0.0, 0.0, 300.0, 300.0).to_path(MACHINE_TOLERANCE_MM),
+        ));
+        doc.layer_mut(0).expect("layer 0").output = true;
+        set_mode(&mut doc, 0, hburn_doc::LayerMode::Fill);
+        doc.layer_mut(0).expect("layer").settings.interval = 0.1;
+
+        let mut batch = LineBatch::new();
+        build_document(&mut batch, &doc, 0.5, &CanvasTheme::dark());
+
+        // Two vertices per line, plus the square's own 8.
+        let lines = (batch.len() - 8) / 2;
+        assert!(
+            lines <= MAX_HATCH_LINES as usize,
+            "{lines} hatch lines is too many to draw every frame"
+        );
+        assert!(lines > 0, "no hatch at all");
+    }
+
+    #[test]
+    fn zooming_in_never_coarsens_the_hatch() {
+        // The hint converges on the real spacing rather than drifting away
+        // from it, so what you see at high zoom is what will be burned.
+        let mut doc = doc_with_square();
+        set_mode(&mut doc, 0, hburn_doc::LayerMode::Fill);
+
+        let mut far = LineBatch::new();
+        build_document(&mut far, &doc, 1.0, &CanvasTheme::dark());
+        let mut near = LineBatch::new();
+        build_document(&mut near, &doc, 20.0, &CanvasTheme::dark());
+
+        assert!(
+            near.len() >= far.len(),
+            "zooming in drew fewer hatch lines: {} vs {}",
+            near.len(),
+            far.len()
+        );
+    }
+
+    #[test]
+    fn a_readable_colour_is_left_alone() {
+        let red = [0.8, 0.1, 0.1, 1.0];
+        assert_eq!(legible(red, [0.05, 0.05, 0.06, 1.0]), red);
+    }
+
+    #[test]
+    fn black_becomes_visible_on_a_dark_background() {
+        // Layer 0 defaults to black, and the dark theme's bed is near-black.
+        let dark = [0.05, 0.05, 0.06, 1.0];
+        let fixed = legible([0.0, 0.0, 0.0, 1.0], dark);
+        assert!(
+            (luminance(fixed) - luminance(dark)).abs() >= MIN_CONTRAST - 1e-4,
+            "still invisible: {fixed:?}"
+        );
+    }
+
+    #[test]
+    fn white_becomes_visible_on_a_light_background() {
+        let light = [0.98, 0.98, 0.98, 1.0];
+        let fixed = legible([1.0, 1.0, 1.0, 1.0], light);
+        assert!(
+            (luminance(fixed) - luminance(light)).abs() >= MIN_CONTRAST - 1e-4,
+            "still invisible: {fixed:?}"
+        );
+    }
+
+    #[test]
+    fn a_corrected_colour_keeps_its_hue() {
+        // The alternative — substituting a fixed readable colour — makes the
+        // layer colour picker a liar: choose dark red, get blue.
+        let dark_red = [0.10, 0.0, 0.0, 1.0];
+        let fixed = legible(dark_red, [0.03, 0.03, 0.03, 1.0]);
+
+        assert!(fixed[0] > fixed[1] && fixed[0] > fixed[2], "{fixed:?}");
+        assert!(
+            fixed[1] < 0.35 && fixed[2] < 0.35,
+            "washed out to grey: {fixed:?}"
+        );
+    }
+
+    #[test]
+    fn alpha_survives_the_contrast_fix() {
+        let fixed = legible([0.0, 0.0, 0.0, 0.35], [0.05, 0.05, 0.06, 1.0]);
+        assert!((fixed[3] - 0.35).abs() < 1e-6, "{fixed:?}");
     }
 
     #[test]
@@ -264,9 +587,9 @@ mod tests {
         doc.layer_mut(0).expect("layer 0").output = true;
 
         let mut zoomed_out = LineBatch::new();
-        build_document(&mut zoomed_out, &doc, 0.3);
+        build_document(&mut zoomed_out, &doc, 0.3, &CanvasTheme::dark());
         let mut zoomed_in = LineBatch::new();
-        build_document(&mut zoomed_in, &doc, 60.0);
+        build_document(&mut zoomed_in, &doc, 60.0, &CanvasTheme::dark());
 
         assert!(
             zoomed_in.len() > zoomed_out.len(),
@@ -282,7 +605,7 @@ mod tests {
         let tp = generate(&doc, &GenerateOptions::default()).expect("generates");
 
         let mut batch = LineBatch::new();
-        build_toolpath(&mut batch, &tp, &doc, None, true);
+        build_toolpath(&mut batch, &tp, &doc, None, true, &CanvasTheme::dark());
 
         let travels = batch
             .vertices
@@ -305,7 +628,7 @@ mod tests {
         let tp = generate(&doc, &GenerateOptions::default()).expect("generates");
 
         let mut batch = LineBatch::new();
-        build_toolpath(&mut batch, &tp, &doc, None, false);
+        build_toolpath(&mut batch, &tp, &doc, None, false, &CanvasTheme::dark());
         assert!(
             batch
                 .vertices
@@ -320,9 +643,16 @@ mod tests {
         let tp = generate(&doc, &GenerateOptions::default()).expect("generates");
 
         let mut full = LineBatch::new();
-        build_toolpath(&mut full, &tp, &doc, None, true);
+        build_toolpath(&mut full, &tp, &doc, None, true, &CanvasTheme::dark());
         let mut partial = LineBatch::new();
-        build_toolpath(&mut partial, &tp, &doc, Some(tp.ops.len() / 2), true);
+        build_toolpath(
+            &mut partial,
+            &tp,
+            &doc,
+            Some(tp.ops.len() / 2),
+            true,
+            &CanvasTheme::dark(),
+        );
 
         assert!(partial.len() < full.len());
         assert!(!partial.is_empty());
@@ -333,8 +663,15 @@ mod tests {
         let doc = doc_with_square();
         let tp = generate(&doc, &GenerateOptions::default()).expect("generates");
 
-        let head =
-            build_toolpath(&mut LineBatch::new(), &tp, &doc, None, true).expect("head position");
+        let head = build_toolpath(
+            &mut LineBatch::new(),
+            &tp,
+            &doc,
+            None,
+            true,
+            &CanvasTheme::dark(),
+        )
+        .expect("head position");
         // The square closes, so the head ends where cutting began.
         assert!(
             (head.x - 10.0).abs() < 1e-6 || (head.x - 30.0).abs() < 1e-6,
@@ -349,7 +686,7 @@ mod tests {
         let tp = generate(&doc, &GenerateOptions::default()).expect("generates");
 
         let mut batch = LineBatch::new();
-        build_toolpath(&mut batch, &tp, &doc, None, false);
+        build_toolpath(&mut batch, &tp, &doc, None, false, &CanvasTheme::dark());
         let c = batch.vertices[0].color;
         assert!(
             c[0] + c[1] + c[2] > 0.4,
@@ -372,7 +709,10 @@ mod tests {
         let doc = Document::new();
         let tp = Toolpath::new();
         let mut batch = LineBatch::new();
-        assert_eq!(build_toolpath(&mut batch, &tp, &doc, None, true), None);
+        assert_eq!(
+            build_toolpath(&mut batch, &tp, &doc, None, true, &CanvasTheme::dark()),
+            None
+        );
         build_job_bounds(&mut batch, &tp, [1.0, 1.0, 0.0, 1.0]);
         assert!(batch.is_empty());
     }

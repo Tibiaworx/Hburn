@@ -6,6 +6,52 @@ use hburn_doc::Document;
 use hburn_post::{DeviceProfile, GrblPost, PostProcessor};
 use hburn_toolpath::{GenerateOptions, Toolpath, generate};
 
+/// Fills for the three transport controls.
+///
+/// Colour-coded rather than three identical grey buttons: these are the
+/// controls reached for in a hurry, sometimes while watching the machine rather
+/// than the screen, and green/amber/red is the vocabulary everyone already has.
+/// Chosen dark enough that white text reads on them in either UI theme.
+const RUN_FILL: egui::Color32 = egui::Color32::from_rgb(38, 122, 58);
+const HOLD_FILL: egui::Color32 = egui::Color32::from_rgb(160, 108, 20);
+const STOP_FILL: egui::Color32 = egui::Color32::from_rgb(168, 46, 46);
+
+/// Size of a transport button, in points.
+///
+/// Deliberately larger than a default button. Stop in particular has to be
+/// findable without aiming.
+const TRANSPORT_SIZE: egui::Vec2 = egui::vec2(96.0, 34.0);
+
+/// A large, colour-coded machine control.
+///
+/// Disabled buttons keep their shape but lose the colour, so the row does not
+/// reflow as the machine changes state — a Stop button that moves because Pause
+/// became available is a Stop button you miss.
+fn transport_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    fill: egui::Color32,
+    enabled: bool,
+) -> egui::Response {
+    let fill = if enabled {
+        fill
+    } else {
+        ui.visuals().widgets.inactive.weak_bg_fill
+    };
+    let text = if enabled {
+        egui::Color32::WHITE
+    } else {
+        ui.visuals().widgets.noninteractive.fg_stroke.color
+    };
+
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(egui::RichText::new(label).color(text).strong())
+            .fill(fill)
+            .min_size(TRANSPORT_SIZE),
+    )
+}
+
 /// Owns the generated job and the controls around it.
 pub struct JobPanel {
     pub profile: DeviceProfile,
@@ -201,15 +247,23 @@ impl JobPanel {
         let running = self.is_running();
         let ready = connected && self.gcode.is_some() && !running && machine.can_start_job();
 
+        let paused = self
+            .progress
+            .as_ref()
+            .is_some_and(|p| p.state == JobState::Paused);
+
         ui.horizontal_wrapped(|ui| {
-            let start = ui.add_enabled(
-                ready,
-                egui::Button::new(egui::RichText::new("⏵ Run").strong()),
-            );
-            let start = if connected && !machine.can_start_job() && !running {
-                start.on_hover_text(format!("Machine is {machine:?}, not idle"))
+            let start = transport_button(ui, "⏵  Run", RUN_FILL, ready);
+            let start = if !connected {
+                start.on_hover_text("Not connected")
+            } else if self.gcode.is_none() {
+                start.on_hover_text("Generate a toolpath first")
+            } else if running {
+                start.on_hover_text("A job is already running")
+            } else if machine.can_start_job() {
+                start.on_hover_text("Send the job to the machine")
             } else {
-                start
+                start.on_hover_text(format!("Machine is {machine:?}, not idle"))
             };
             if start.clicked()
                 && let Some(gcode) = self.gcode.clone()
@@ -218,51 +272,53 @@ impl JobPanel {
                 device.send(DeviceCommand::RunJob(gcode));
             }
 
-            let paused = self
-                .progress
-                .as_ref()
-                .is_some_and(|p| p.state == JobState::Paused);
-
-            if paused {
-                if ui
-                    .add_enabled(running, egui::Button::new("Resume"))
-                    .clicked()
-                {
-                    device.send(DeviceCommand::ResumeJob);
-                }
-            } else if ui
-                .add_enabled(running, egui::Button::new("Pause"))
+            // One button, two labels: pause and resume are the same control, and
+            // two separate buttons would leave a dead one on screen at all times.
+            let (label, hint) = if paused {
+                ("⏵  Resume", "Carry on from where the job stopped")
+            } else {
+                ("⏸  Pause", "Finish the current move, then hold")
+            };
+            if transport_button(ui, label, HOLD_FILL, running)
+                .on_hover_text(hint)
                 .clicked()
             {
-                device.send(DeviceCommand::PauseJob);
+                if paused {
+                    device.send(DeviceCommand::ResumeJob);
+                } else {
+                    device.send(DeviceCommand::PauseJob);
+                }
             }
 
-            if ui
-                .add_enabled(
-                    running,
-                    egui::Button::new(
-                        egui::RichText::new("Stop").color(egui::Color32::from_rgb(240, 120, 120)),
-                    ),
+            // Enabled whenever there is a machine listening, not merely when
+            // this app believes a job is running. If the head is moving and the
+            // app has lost track of why, that is exactly when stop matters most.
+            if transport_button(ui, "⏹  Stop", STOP_FILL, connected)
+                .on_hover_text(
+                    "Abort and soft-reset the controller. Safe to press at any \
+                     time the machine is connected.",
                 )
-                .on_hover_text("Abort the job and soft-reset the controller")
                 .clicked()
             {
                 device.send(DeviceCommand::AbortJob);
             }
-
-            if ui
-                .add_enabled(self.gcode.is_some(), egui::Button::new("Save G-code…"))
-                .clicked()
-                && let Some(gcode) = &self.gcode
-                && let Some(path) = rfd::FileDialog::new()
-                    .add_filter("G-code", &["nc", "gcode", "txt"])
-                    .set_file_name("hburn.nc")
-                    .save_file()
-                && let Err(e) = std::fs::write(&path, gcode)
-            {
-                log::error!("could not write {}: {e}", path.display());
-            }
         });
+
+        // Separated from the transport controls: a file dialog sitting next to
+        // Stop is a misclick waiting to happen.
+        ui.add_space(2.0);
+        if ui
+            .add_enabled(self.gcode.is_some(), egui::Button::new("Save G-code…"))
+            .clicked()
+            && let Some(gcode) = &self.gcode
+            && let Some(path) = rfd::FileDialog::new()
+                .add_filter("G-code", &["nc", "gcode", "txt"])
+                .set_file_name("hburn.nc")
+                .save_file()
+            && let Err(e) = std::fs::write(&path, gcode)
+        {
+            log::error!("could not write {}: {e}", path.display());
+        }
     }
 
     fn progress_bar(&self, ui: &mut egui::Ui) {
