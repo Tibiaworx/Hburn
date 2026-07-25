@@ -323,6 +323,42 @@ impl Console {
                     ui.label("");
                     ui.end_row();
                 });
+
+            ui.horizontal_wrapped(|ui| {
+                // The other half of "start from user origin": jog the head to
+                // the corner of the material, press this, and every job posted
+                // in that mode lands there.
+                if ui
+                    .button("Set origin")
+                    .on_hover_text(
+                        "Make the current position X0 Y0 (G10 L20 P0). Stored by \
+                         the controller, so it survives a reset and applies to \
+                         every job set to start from the user origin.",
+                    )
+                    .clicked()
+                {
+                    device.send(DeviceCommand::Send("G10 L20 P0 X0 Y0".into()));
+                }
+                if ui
+                    .button("Go to origin")
+                    .on_hover_text("Rapid to X0 Y0 with the laser off (G0)")
+                    .clicked()
+                {
+                    device.send(DeviceCommand::Send("G0 X0 Y0".into()));
+                }
+                if ui
+                    .button("Clear offset")
+                    .on_hover_text(
+                        "Discard the stored origin (G10 L20 P0 back to machine \
+                         zero, then G92.1). Coordinates return to being measured \
+                         from the homing switches.",
+                    )
+                    .clicked()
+                {
+                    device.send(DeviceCommand::Send("G10 L2 P0 X0 Y0".into()));
+                    device.send(DeviceCommand::Send("G92.1".into()));
+                }
+            });
         });
 
         ui.horizontal_wrapped(|ui| {

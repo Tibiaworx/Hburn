@@ -205,6 +205,37 @@ fn contours_extent(contours: &[hburn_geom::Polyline]) -> Option<f64> {
     bounds.map(|b| b.width().max(b.height()))
 }
 
+/// Colour for the job origin marker.
+pub const ORIGIN_COLOR: [f32; 4] = [0.20, 0.90, 0.40, 0.95];
+
+/// Half-size of the job origin marker, in screen pixels.
+const ORIGIN_MARKER_PX: f64 = 11.0;
+
+/// Mark the point of the job that will sit on the machine's zero.
+///
+/// Drawn as a crosshair in a circle — a datum, deliberately unlike the square
+/// selection handles and the crosshair-in-a-box move marker. Without it the
+/// anchor setting is invisible until the job runs somewhere unexpected.
+pub fn build_origin_marker(batch: &mut LineBatch, at: Point, px_per_mm: f64) {
+    if px_per_mm <= 0.0 {
+        return;
+    }
+    let half = ORIGIN_MARKER_PX / px_per_mm;
+    batch.circle(at, half * 0.6, 24, ORIGIN_COLOR);
+    // Arms reach past the circle, so the exact point is readable even where the
+    // marker sits on top of artwork.
+    batch.line(
+        Point::new(at.x - half, at.y),
+        Point::new(at.x + half, at.y),
+        ORIGIN_COLOR,
+    );
+    batch.line(
+        Point::new(at.x, at.y - half),
+        Point::new(at.x, at.y + half),
+        ORIGIN_COLOR,
+    );
+}
+
 /// Append a toolpath: cuts in their layer colour, travels in red.
 ///
 /// `up_to` limits how much of the path is drawn, which drives the preview

@@ -15,8 +15,10 @@
 //! machines, and what makes adding a firmware dialect a single-crate change.
 
 pub mod grbl;
+pub mod origin;
 
 pub use grbl::GrblPost;
+pub use origin::{JobOrigin, StartFrom, offset_for};
 
 use hburn_toolpath::Toolpath;
 use serde::{Deserialize, Serialize};
@@ -49,6 +51,21 @@ pub struct DeviceProfile {
     pub end_gcode: String,
     /// Nominal rapid speed, mm/min. Used only for time estimation.
     pub rapid_rate: f64,
+    /// What the job's coordinates are measured from.
+    ///
+    /// A machine property rather than a document one: whether coordinates can
+    /// be trusted absolutely depends on whether the machine has limit switches,
+    /// not on what is being cut.
+    #[serde(default = "default_start_from")]
+    pub start_from: origin::StartFrom,
+    /// Which point of the job lands on zero, when the mode is relative.
+    #[serde(default)]
+    pub job_origin: origin::JobOrigin,
+}
+
+/// Absolute, matching how the canvas has always behaved.
+fn default_start_from() -> origin::StartFrom {
+    origin::StartFrom::Absolute
 }
 
 impl DeviceProfile {
@@ -72,6 +89,11 @@ impl DeviceProfile {
             start_gcode: String::new(),
             end_gcode: String::new(),
             rapid_rate: 3000.0,
+            // Absolute by default. It is the mode that matches the canvas, and
+            // the one that fails safely: a machine without homing refuses to
+            // move rather than running the job in the wrong place.
+            start_from: origin::StartFrom::Absolute,
+            job_origin: origin::JobOrigin::default(),
         }
     }
 }

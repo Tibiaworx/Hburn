@@ -3,7 +3,7 @@
 use crate::device_worker::{DeviceCommand, DeviceHandle};
 use hburn_device::{JobProgress, JobState, MachineState, MachineStatus};
 use hburn_doc::Document;
-use hburn_post::{DeviceProfile, GrblPost, PostProcessor};
+use hburn_post::{DeviceProfile, GrblPost, PostProcessor, StartFrom};
 use hburn_toolpath::{GenerateOptions, Toolpath, generate};
 
 /// Fills for the three transport controls.
@@ -50,6 +50,86 @@ fn transport_button(
             .fill(fill)
             .min_size(TRANSPORT_SIZE),
     )
+}
+
+/// Size of the 3x3 job-origin selector, in points.
+const ORIGIN_SELECTOR_PX: f32 = 62.0;
+
+/// A 3x3 anchor picker drawn as the job's bounding box.
+///
+/// Nine labelled buttons would take the same space and say less. Drawn as a
+/// rectangle with a dot at each anchor, it shows the thing being chosen: which
+/// part of the artwork sits on the machine's zero.
+fn origin_selector(ui: &mut egui::Ui, origin: &mut hburn_post::JobOrigin) -> bool {
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ORIGIN_SELECTOR_PX, ORIGIN_SELECTOR_PX),
+        egui::Sense::click(),
+    );
+    let mut changed = false;
+
+    // Where each cell's dot sits, inset so the outline is not drawn over.
+    let inner = rect.shrink(10.0);
+    let position = |column: usize, row: usize| {
+        #[allow(clippy::cast_precision_loss)]
+        egui::pos2(
+            inner.left() + inner.width() * (column as f32) / 2.0,
+            inner.top() + inner.height() * (row as f32) / 2.0,
+        )
+    };
+
+    if response.clicked()
+        && let Some(pointer) = response.interact_pointer_pos()
+    {
+        // Nearest anchor rather than a strict cell hit-test: the dots are small,
+        // and every point in the widget has an unambiguous closest one.
+        let nearest = hburn_post::JobOrigin::all().into_iter().min_by(|a, b| {
+            let d = |o: &hburn_post::JobOrigin| {
+                let (c, r) = o.cell();
+                position(c, r).distance_sq(pointer)
+            };
+            d(a).total_cmp(&d(b))
+        });
+        if let Some(nearest) = nearest
+            && nearest != *origin
+        {
+            *origin = nearest;
+            changed = true;
+        }
+    }
+
+    if ui.is_rect_visible(rect) {
+        let visuals = ui.style().interact(&response);
+        let painter = ui.painter();
+        painter.rect_filled(rect, visuals.corner_radius, visuals.weak_bg_fill);
+        // The artwork's extent, so the dots read as points on a job rather than
+        // as an abstract nine-square grid.
+        painter.rect_stroke(
+            inner.expand(4.0),
+            0.0,
+            egui::Stroke::new(1.0, visuals.fg_stroke.color.gamma_multiply(0.5)),
+            egui::StrokeKind::Middle,
+        );
+
+        for candidate in hburn_post::JobOrigin::all() {
+            let (column, row) = candidate.cell();
+            let at = position(column, row);
+            if candidate == *origin {
+                painter.circle_filled(at, 4.5, visuals.fg_stroke.color);
+            } else {
+                painter.circle_stroke(
+                    at,
+                    3.0,
+                    egui::Stroke::new(1.0, visuals.fg_stroke.color.gamma_multiply(0.6)),
+                );
+            }
+        }
+    }
+
+    response.on_hover_text(format!(
+        "Which part of the job sits on the machine's zero.\nCurrently: {}",
+        origin.label()
+    ));
+    changed
 }
 
 /// Owns the generated job and the controls around it.
@@ -105,6 +185,22 @@ impl JobPanel {
         self.progress.as_ref().is_some_and(|p| p.state.is_active())
     }
 
+    /// Where the job's anchor sits, for the canvas marker.
+    ///
+    /// `None` in absolute mode, where there is no anchor, and before Generate:
+    /// the offset is taken from the *toolpath's* extents, which include travels
+    /// and overscan and so are not quite the artwork's. Showing a marker from
+    /// the document bounds would be off by the overscan and impossible to
+    /// explain when the job landed somewhere else.
+    #[must_use]
+    pub fn origin_marker(&self) -> Option<hburn_geom::Point> {
+        if !self.profile.start_from.is_relative() {
+            return None;
+        }
+        let bounds = self.toolpath.as_ref()?.bounds()?;
+        Some(self.profile.job_origin.point(bounds))
+    }
+
     /// How many ops of the preview to draw, honouring the scrubber.
     #[must_use]
     pub fn preview_limit(&self) -> Option<usize> {
@@ -118,6 +214,65 @@ impl JobPanel {
             clippy::cast_sign_loss
         )]
         Some((toolpath.ops.len() as f32 * self.scrub.clamp(0.0, 1.0)) as usize)
+    }
+
+    /// Re-post the existing toolpath.
+    ///
+    /// The IR is always in bed coordinates, so changing where the job starts
+    /// changes only the G-code — no need to re-run generation, which for a
+    /// raster engrave is seconds of work.
+    fn repost(&mut self) {
+        if let Some(toolpath) = &self.toolpath {
+            self.gcode = Some(GrblPost.post(toolpath, &self.profile));
+        }
+    }
+
+    /// Where the job starts, and which part of it lands there.
+    fn origin_controls(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut changed = false;
+
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label("Start from");
+                egui::ComboBox::from_id_salt("hburn-start-from")
+                    .selected_text(self.profile.start_from.label())
+                    .show_ui(ui, |ui| {
+                        for mode in StartFrom::all() {
+                            if ui
+                                .selectable_label(self.profile.start_from == mode, mode.label())
+                                .on_hover_text(mode.hint())
+                                .clicked()
+                            {
+                                self.profile.start_from = mode;
+                                changed = true;
+                            }
+                        }
+                    });
+
+                ui.add_space(4.0);
+                if self.profile.start_from.is_relative() {
+                    ui.weak(self.profile.job_origin.label());
+                } else {
+                    // The anchor has no meaning in absolute mode, and saying so
+                    // beats leaving a live-looking control that does nothing.
+                    ui.weak("Anchor unused");
+                }
+            });
+
+            ui.add_space(8.0);
+            ui.add_enabled_ui(self.profile.start_from.is_relative(), |ui| {
+                changed |= origin_selector(ui, &mut self.profile.job_origin);
+            });
+        });
+
+        if self.profile.start_from == StartFrom::Absolute {
+            ui.weak("Needs a homed machine.");
+        }
+
+        if changed {
+            self.repost();
+        }
+        changed
     }
 
     fn regenerate(&mut self, doc: &Document) {
@@ -198,6 +353,9 @@ impl JobPanel {
                 dirty |= response.changed();
             });
         }
+
+        ui.separator();
+        dirty |= self.origin_controls(ui);
 
         ui.separator();
         self.controls(ui, device, status, connected);

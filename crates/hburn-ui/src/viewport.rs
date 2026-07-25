@@ -24,6 +24,8 @@ pub struct CanvasState<'a> {
     pub preview_limit: Option<usize>,
     pub show_travels: bool,
     pub snap: &'a crate::snap::SnapSettings,
+    /// Where the job's anchor sits, when it has one.
+    pub origin_marker: Option<Point>,
 }
 
 /// Zoom sensitivity per unit of scroll delta.
@@ -157,6 +159,13 @@ impl Viewport {
                 );
                 self.draw_selection(state);
             }
+        }
+
+        // Drawn in both modes and last, so it sits on top of the artwork it
+        // refers to. Where the job starts is worth seeing while arranging, not
+        // only while previewing.
+        if let Some(at) = state.origin_marker {
+            hburn_render::build_origin_marker(&mut self.batch, at, self.camera.px_per_mm);
         }
 
         self.last_vertex_count = self.batch.len();

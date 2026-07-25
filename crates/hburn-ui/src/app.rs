@@ -791,6 +791,7 @@ impl egui_dock::TabViewer for Viewer<'_> {
                     preview_limit: self.job.preview_limit(),
                     show_travels: self.job.show_travels,
                     snap: self.snap,
+                    origin_marker: self.job.origin_marker(),
                 };
                 self.actions.extend(self.viewport.ui(ui, &mut state));
             }

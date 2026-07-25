@@ -1,6 +1,7 @@
 //! GRBL-family post-processor.
 
 use crate::{DeviceProfile, PostProcessor};
+use hburn_geom::Vec2;
 use hburn_toolpath::{LaserMode, Op, Toolpath};
 use std::fmt::Write as _;
 
@@ -39,10 +40,15 @@ impl PostProcessor for GrblPost {
         let mut out = String::with_capacity(toolpath.len() * 24);
         let mut modal = ModalState::default();
 
+        // Computed once from the whole job: every coordinate below is shifted
+        // by it so the chosen anchor lands on the machine's zero.
+        let offset =
+            crate::origin::offset_for(profile.start_from, profile.job_origin, toolpath.bounds());
+
         self.preamble(&mut out, profile);
 
         for op in &toolpath.ops {
-            self.emit(&mut out, op, profile, &mut modal);
+            self.emit(&mut out, op, profile, &mut modal, offset);
         }
 
         self.epilogue(&mut out, profile, &modal);
@@ -73,9 +79,24 @@ impl GrblPost {
         out.push_str("G90\n"); // absolute positioning
         out.push_str(if profile.use_inches { "G20\n" } else { "G21\n" });
         out.push_str("M5\n"); // laser off until we say otherwise
+
+        if profile.start_from == crate::origin::StartFrom::CurrentPosition {
+            // Make "here" zero for the duration of this job. G92 rather than
+            // G10 L20: G10 writes a persistent work offset that would silently
+            // change where every later job runs, which is not something a
+            // per-job setting should do behind the operator's back.
+            out.push_str("G92 X0 Y0\n");
+        }
     }
 
-    fn emit(&self, out: &mut String, op: &Op, profile: &DeviceProfile, modal: &mut ModalState) {
+    fn emit(
+        &self,
+        out: &mut String,
+        op: &Op,
+        profile: &DeviceProfile,
+        modal: &mut ModalState,
+        offset: Vec2,
+    ) {
         match op {
             Op::LayerMark { layer, name } => {
                 let _ = writeln!(out, "; layer {layer}: {name}");
@@ -129,8 +150,8 @@ impl GrblPost {
                 let _ = write!(
                     line,
                     " X{} Y{}",
-                    self.coord(to.x, profile),
-                    self.coord(to.y, profile)
+                    self.coord(to.x - offset.x, profile),
+                    self.coord(to.y - offset.y, profile)
                 );
                 out.push_str(line.trim_start());
                 out.push('\n');
@@ -145,8 +166,8 @@ impl GrblPost {
                 let _ = write!(
                     line,
                     " X{} Y{}",
-                    self.coord(to.x, profile),
-                    self.coord(to.y, profile)
+                    self.coord(to.x - offset.x, profile),
+                    self.coord(to.y - offset.y, profile)
                 );
                 self.append_feed_and_power(&mut line, *feed, *power, profile, modal);
                 out.push_str(line.trim_start());
@@ -169,10 +190,10 @@ impl GrblPost {
                 modal.motion = None;
                 let mut line = format!(
                     "{code} X{} Y{} I{} J{}",
-                    self.coord(to.x, profile),
-                    self.coord(to.y, profile),
-                    self.coord(center.x, profile),
-                    self.coord(center.y, profile)
+                    self.coord(to.x - offset.x, profile),
+                    self.coord(to.y - offset.y, profile),
+                    self.coord(center.x - offset.x, profile),
+                    self.coord(center.y - offset.y, profile)
                 );
                 self.append_feed_and_power(&mut line, *feed, *power, profile, modal);
                 out.push_str(&line);
@@ -210,6 +231,14 @@ impl GrblPost {
         }
         if profile.return_to_origin {
             out.push_str("G0 X0 Y0\n");
+        }
+        if profile.start_from == crate::origin::StartFrom::CurrentPosition {
+            // Undo the temporary offset. Left in place it would persist across
+            // a reconnect and quietly displace the next job — including one
+            // posted for absolute coordinates, which is the dangerous case.
+            // After the return-to-origin above, so that still lands on the job
+            // start rather than on the machine's own zero.
+            out.push_str("G92.1\n");
         }
         if !profile.end_gcode.trim().is_empty() {
             for line in profile.end_gcode.lines() {
@@ -293,6 +322,124 @@ mod tests {
         assert_eq!(lines[0], "G90");
         assert_eq!(lines[1], "G21");
         assert_eq!(lines[2], "M5");
+    }
+
+    /// A 10mm square job sitting away from the bed origin.
+    fn offset_job() -> Toolpath {
+        let mut tp = Toolpath::new();
+        tp.push(Op::Rapid {
+            to: Point::new(100.0, 50.0),
+        });
+        tp.push(cut(110.0, 50.0, 600.0, 1.0));
+        tp.push(cut(110.0, 60.0, 600.0, 1.0));
+        tp.push(cut(100.0, 60.0, 600.0, 1.0));
+        tp.push(cut(100.0, 50.0, 600.0, 1.0));
+        tp
+    }
+
+    #[test]
+    fn absolute_mode_emits_the_coordinates_as_drawn() {
+        let mut p = profile();
+        p.start_from = crate::origin::StartFrom::Absolute;
+        let out = GrblPost.post(&offset_job(), &p);
+
+        assert!(out.contains("X100 Y50"), "got:\n{out}");
+        // No temporary offset: absolute means the machine's own zero.
+        assert!(!out.contains("G92"), "absolute mode set an offset:\n{out}");
+    }
+
+    #[test]
+    fn current_position_moves_the_anchor_to_zero() {
+        let mut p = profile();
+        p.start_from = crate::origin::StartFrom::CurrentPosition;
+        p.job_origin = crate::origin::JobOrigin::BottomLeft;
+        let out = GrblPost.post(&offset_job(), &p);
+
+        // The job's lower-left was at (100, 50); it must now start at zero.
+        assert!(out.contains("X0 Y0"), "got:\n{out}");
+        assert!(out.contains("X10 Y10"), "opposite corner wrong:\n{out}");
+        assert!(
+            !out.contains("X100"),
+            "still emitting bed coordinates:\n{out}"
+        );
+    }
+
+    #[test]
+    fn centring_puts_the_job_half_each_side_of_zero() {
+        let mut p = profile();
+        p.start_from = crate::origin::StartFrom::CurrentPosition;
+        p.job_origin = crate::origin::JobOrigin::Center;
+        let out = GrblPost.post(&offset_job(), &p);
+
+        // A 10mm square centred on zero runs from -5 to +5 on both axes.
+        assert!(out.contains("X-5 Y-5"), "got:\n{out}");
+        assert!(out.contains("X5 Y5"), "got:\n{out}");
+    }
+
+    #[test]
+    fn top_right_puts_the_whole_job_in_negative_space() {
+        // Anchoring at the far corner means everything burns below and left of
+        // the head — the usual choice when the head starts at the top right.
+        let mut p = profile();
+        p.start_from = crate::origin::StartFrom::CurrentPosition;
+        p.job_origin = crate::origin::JobOrigin::TopRight;
+        let out = GrblPost.post(&offset_job(), &p);
+
+        let mut checked = 0;
+        for line in body(&out) {
+            // Every X word, not only lines carrying an explicit G0/G1: motion
+            // is modal, so most lines are a bare "X… Y…" and a prefix match
+            // would inspect a fraction of the job and pass regardless.
+            for word in line.split_whitespace() {
+                let Some(value) = word.strip_prefix('X') else {
+                    continue;
+                };
+                let x: f64 = value.parse().expect("x is a number");
+                assert!(x <= 0.0, "{line} is right of the origin");
+                checked += 1;
+            }
+        }
+        assert!(checked >= 5, "only inspected {checked} moves");
+    }
+
+    #[test]
+    fn a_temporary_offset_is_always_cleared() {
+        // Left in place, G92 persists across a reconnect and displaces the next
+        // job — including one posted for absolute coordinates.
+        let mut p = profile();
+        p.start_from = crate::origin::StartFrom::CurrentPosition;
+        let out = GrblPost.post(&offset_job(), &p);
+
+        let set = out.find("G92 X0 Y0").expect("offset never set");
+        let cleared = out.find("G92.1").expect("offset never cleared");
+        assert!(set < cleared, "cleared before it was set:\n{out}");
+    }
+
+    #[test]
+    fn returning_to_origin_happens_before_the_offset_is_cleared() {
+        // Otherwise the head parks on the machine's zero rather than on the
+        // job's, which for an unhomed machine is an arbitrary place.
+        let mut p = profile();
+        p.start_from = crate::origin::StartFrom::CurrentPosition;
+        p.return_to_origin = true;
+        let out = GrblPost.post(&offset_job(), &p);
+
+        let park = out.rfind("G0 X0 Y0").expect("no return to origin");
+        let cleared = out.find("G92.1").expect("offset never cleared");
+        assert!(park < cleared, "parked after clearing the offset:\n{out}");
+    }
+
+    #[test]
+    fn user_origin_shifts_the_job_but_sets_no_offset() {
+        // The machine already holds the zero, set once with G10 L20. Emitting
+        // G92 here would stack a second offset on top of it.
+        let mut p = profile();
+        p.start_from = crate::origin::StartFrom::UserOrigin;
+        p.job_origin = crate::origin::JobOrigin::BottomLeft;
+        let out = GrblPost.post(&offset_job(), &p);
+
+        assert!(out.contains("X0 Y0"), "job not shifted:\n{out}");
+        assert!(!out.contains("G92"), "stacked an offset:\n{out}");
     }
 
     #[test]

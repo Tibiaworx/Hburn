@@ -112,6 +112,27 @@ impl LineBatch {
         );
     }
 
+    /// Add a closed circle approximated by `segments` chords.
+    ///
+    /// The caller picks the segment count because the right number depends on
+    /// how large the circle is on screen, which this layer does not know.
+    pub fn circle(&mut self, center: Point, radius: f64, segments: usize, color: [f32; 4]) {
+        if radius <= 0.0 || segments < 3 {
+            return;
+        }
+        let step = std::f64::consts::TAU / segments as f64;
+        let point_at = |i: usize| {
+            let angle = step * i as f64;
+            Point::new(
+                radius.mul_add(angle.cos(), center.x),
+                radius.mul_add(angle.sin(), center.y),
+            )
+        };
+        for i in 0..segments {
+            self.line(point_at(i), point_at((i + 1) % segments), color);
+        }
+    }
+
     /// Add an axis-aligned grid covering `area` at `spacing` millimetres.
     ///
     /// Lines are placed on absolute multiples of `spacing` rather than relative
