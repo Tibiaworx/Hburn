@@ -15,7 +15,9 @@ pub mod device_worker;
 pub mod image_cache;
 pub mod job;
 pub mod layers;
+pub mod snap;
 pub mod tool;
+pub mod transform_panel;
 pub mod viewport;
 
 pub use tool::{Handle, Modifiers, SelectTool, Tool, ToolAction, ToolContext, ToolKey};

@@ -19,6 +19,7 @@ use std::time::Duration;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Canvas,
+    Shape,
     Layers,
     Job,
     Console,
@@ -28,6 +29,7 @@ impl Tab {
     fn title(self) -> &'static str {
         match self {
             Self::Canvas => "Canvas",
+            Self::Shape => "Shape",
             Self::Layers => "Cuts & Layers",
             Self::Job => "Job",
             Self::Console => "Console",
@@ -51,6 +53,8 @@ pub struct HburnApp {
     history: History,
     selection: Selection,
     tool: SelectTool,
+    snap: crate::snap::SnapSettings,
+    transform: crate::transform_panel::TransformPanel,
     viewport: Viewport,
     layers: LayersPanel,
     job: JobPanel,
@@ -100,7 +104,7 @@ impl HburnApp {
         let [_, right] = dock.main_surface_mut().split_right(
             NodeIndex::root(),
             0.66,
-            vec![Tab::Layers, Tab::Job],
+            vec![Tab::Shape, Tab::Layers, Tab::Job],
         );
         dock.main_surface_mut()
             .split_below(right, 0.55, vec![Tab::Console]);
@@ -111,6 +115,8 @@ impl HburnApp {
             history: History::new(),
             selection: Selection::new(),
             tool: SelectTool::new(),
+            snap: crate::snap::SnapSettings::default(),
+            transform: crate::transform_panel::TransformPanel::new(),
             viewport: Viewport::default(),
             layers: LayersPanel::default(),
             job: JobPanel::default(),
@@ -465,6 +471,9 @@ impl eframe::App for HburnApp {
             doc: &mut self.doc,
             selection: &mut self.selection,
             tool: &mut self.tool,
+            snap: &mut self.snap,
+            transform: &mut self.transform,
+            unit: &self.unit,
             viewport: &mut self.viewport,
             layers: &mut self.layers,
             job: &mut self.job,
@@ -494,6 +503,9 @@ struct Viewer<'a> {
     doc: &'a mut Document,
     selection: &'a mut Selection,
     tool: &'a mut SelectTool,
+    snap: &'a mut crate::snap::SnapSettings,
+    transform: &'a mut crate::transform_panel::TransformPanel,
+    unit: &'a Unit,
     viewport: &'a mut Viewport,
     layers: &'a mut LayersPanel,
     job: &'a mut JobPanel,
@@ -545,8 +557,19 @@ impl egui_dock::TabViewer for Viewer<'_> {
                     toolpath: preview,
                     preview_limit: self.job.preview_limit(),
                     show_travels: self.job.show_travels,
+                    snap: self.snap,
                 };
                 self.actions.extend(self.viewport.ui(ui, &mut state));
+            }
+
+            Tab::Shape => {
+                self.actions.extend(self.transform.ui(
+                    ui,
+                    self.doc,
+                    self.selection,
+                    self.snap,
+                    *self.unit,
+                ));
             }
 
             Tab::Layers => {

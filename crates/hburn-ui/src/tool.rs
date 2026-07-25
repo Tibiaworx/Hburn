@@ -60,6 +60,9 @@ pub struct ToolContext<'a> {
     pub modifiers: Modifiers,
     /// Current zoom, for converting screen-space tolerances to world units.
     pub px_per_mm: f64,
+    pub snap: &'a crate::snap::SnapSettings,
+    /// Coordinates a drag may latch onto, rebuilt when the selection changes.
+    pub snap_targets: &'a crate::snap::SnapTargets,
 }
 
 impl ToolContext<'_> {
@@ -368,6 +371,16 @@ impl SelectTool {
     }
 }
 
+/// Apply an affine to a rectangle, keeping it axis-aligned.
+///
+/// Only correct for transforms without rotation, which is all this is used for:
+/// recovering a drag's starting bounds from its accumulated translation.
+fn transform_rect(transform: Affine, rect: Rect) -> Rect {
+    let a = transform * Point::new(rect.x0, rect.y0);
+    let b = transform * Point::new(rect.x1, rect.y1);
+    Rect::new(a.x.min(b.x), a.y.min(b.y), a.x.max(b.x), a.y.max(b.y))
+}
+
 /// `numerator / denominator`, clamped away from zero and never NaN.
 fn safe_ratio(numerator: f64, denominator: f64) -> f64 {
     if denominator.abs() < 1e-9 {
@@ -405,6 +418,25 @@ impl SelectTool {
                         delta.x = 0.0;
                     }
                 }
+
+                // Snap the *undragged* bounds by the accumulated delta, so the
+                // result depends only on where the pointer is — not on the path
+                // it took. Snapping the current bounds instead would compound
+                // each frame's correction into a drift.
+                if !ctx.modifiers.ctrl
+                    && let Some(bounds) = ctx.selection.bounds(ctx.doc)
+                {
+                    let inverse = applied.inverse();
+                    let start = transform_rect(inverse, bounds);
+                    delta = crate::snap::snap_translation(
+                        start,
+                        delta,
+                        ctx.snap_targets,
+                        ctx.snap,
+                        ctx.px_per_mm,
+                    );
+                }
+
                 let desired = Affine::translate((delta.x, delta.y));
                 Self::step(ctx.selection.ids().to_vec(), applied, desired)
                     .map(|e| vec![ToolAction::Edit(e)])
@@ -611,7 +643,7 @@ impl Tool for SelectTool {
 mod tests {
     use super::*;
     use hburn_doc::{History, Shape};
-    use hburn_geom::Shape as _;
+    use hburn_geom::{Shape as _, Vec2};
 
     fn doc_with_two() -> (Document, ShapeId, ShapeId) {
         let mut doc = Document::new();
@@ -626,6 +658,8 @@ mod tests {
         selection: Selection,
         history: History,
         tool: SelectTool,
+        snap: crate::snap::SnapSettings,
+        snap_targets: crate::snap::SnapTargets,
     }
 
     impl Harness {
@@ -635,6 +669,13 @@ mod tests {
                 selection: Selection::new(),
                 history: History::new(),
                 tool: SelectTool::new(),
+                // Off by default in tests: every assertion here is about the
+                // transform maths, and a snap would quietly round the answers.
+                snap: crate::snap::SnapSettings {
+                    enabled: false,
+                    ..Default::default()
+                },
+                snap_targets: crate::snap::SnapTargets::default(),
             }
         }
 
@@ -646,6 +687,8 @@ mod tests {
                     world,
                     modifiers,
                     px_per_mm: 2.0,
+                    snap: &self.snap,
+                    snap_targets: &self.snap_targets,
                 };
                 match phase {
                     Phase::Down => self.tool.on_pointer_down(&mut ctx),
@@ -664,6 +707,8 @@ mod tests {
                     world: Point::new(0.0, 0.0),
                     modifiers,
                     px_per_mm: 2.0,
+                    snap: &self.snap,
+                    snap_targets: &self.snap_targets,
                 };
                 self.tool.on_key(key, &mut ctx)
             };
@@ -679,6 +724,31 @@ mod tests {
                     ToolAction::Repaint => {}
                 }
             }
+        }
+
+        /// Turn snapping on, targeting only the unselected shapes.
+        ///
+        /// Grid and bed are left off so a test asserts against one known target
+        /// rather than whichever of three happened to be nearest.
+        fn with_shape_snapping(mut self) -> Self {
+            self.snap = crate::snap::SnapSettings {
+                enabled: true,
+                to_grid: false,
+                to_bed: false,
+                to_shapes: true,
+                ..Default::default()
+            };
+            self.rebuild_snap_targets();
+            self
+        }
+
+        fn rebuild_snap_targets(&mut self) {
+            self.snap_targets = crate::snap::SnapTargets::build(
+                &self.doc,
+                &self.selection,
+                Rect::new(0.0, 0.0, 400.0, 300.0),
+                &self.snap,
+            );
         }
 
         /// World position of the move marker for the current selection.
@@ -709,6 +779,119 @@ mod tests {
         ctrl: false,
         alt: false,
     };
+    const CTRL: Modifiers = Modifiers {
+        shift: false,
+        ctrl: true,
+        alt: false,
+    };
+
+    /// Drag the selection's move marker by `offset`, in `steps` move events.
+    ///
+    /// Returns the marker's starting position so callers can compute where the
+    /// pointer ended up.
+    fn drag_selection(h: &mut Harness, offset: Vec2, steps: u32, modifiers: Modifiers) -> Point {
+        let grab = h.move_marker();
+        h.run(grab, modifiers, Phase::Down);
+        for step in 1..=steps {
+            let t = f64::from(step) / f64::from(steps);
+            h.run(grab + offset * t, modifiers, Phase::Move);
+        }
+        h.run(grab + offset, modifiers, Phase::Up);
+        grab
+    }
+
+    /// 2 px/mm and an 8px threshold, so a snap reaches 4mm.
+    ///
+    /// `a` is 0..20 and `b` starts at x=50, so moving `a` right by 28.5mm puts
+    /// its right edge at 48.5 — 1.5mm short, within reach.
+    const NEAR_MISS: f64 = 28.5;
+
+    #[test]
+    fn a_near_miss_drag_lands_flush_against_the_other_shape() {
+        let (doc, a, _) = doc_with_two();
+        let mut h = Harness::new(doc);
+        h.selection.set(vec![a]);
+        let mut h = h.with_shape_snapping();
+
+        drag_selection(&mut h, Vec2::new(NEAR_MISS, 0.0), 5, PLAIN);
+
+        // Flush, not merely close: the gap is what the snap exists to remove.
+        assert!(
+            (h.bounds_of(a).x1 - 50.0).abs() < 1e-9,
+            "did not snap: {:?}",
+            h.bounds_of(a)
+        );
+    }
+
+    #[test]
+    fn ctrl_suspends_snapping() {
+        // Sometimes 48.5 is the number you actually wanted.
+        let (doc, a, _) = doc_with_two();
+        let mut h = Harness::new(doc);
+        h.selection.set(vec![a]);
+        let mut h = h.with_shape_snapping();
+
+        drag_selection(&mut h, Vec2::new(NEAR_MISS, 0.0), 5, CTRL);
+
+        assert!(
+            (h.bounds_of(a).x1 - (20.0 + NEAR_MISS)).abs() < 1e-9,
+            "ctrl did not suspend the snap: {:?}",
+            h.bounds_of(a)
+        );
+    }
+
+    #[test]
+    fn dragging_through_a_snap_and_out_again_leaves_no_residue() {
+        // The regression this guards: correcting the *current* bounds each frame
+        // bakes every frame's correction into the next one, so a drag that
+        // brushes past a target arrives permanently offset by 1.5mm.
+        let (doc, a, _) = doc_with_two();
+        let mut h = Harness::new(doc);
+        h.selection.set(vec![a]);
+        let mut h = h.with_shape_snapping();
+
+        let grab = h.move_marker();
+        h.run(grab, PLAIN, Phase::Down);
+        // Pass through the snap zone...
+        h.run(grab + Vec2::new(NEAR_MISS, 0.0), PLAIN, Phase::Move);
+        // ...then well clear of every target.
+        h.run(grab + Vec2::new(200.0, 0.0), PLAIN, Phase::Move);
+        h.run(grab + Vec2::new(200.0, 0.0), PLAIN, Phase::Up);
+
+        assert!(
+            (h.bounds_of(a).x0 - 200.0).abs() < 1e-9,
+            "snap residue carried out of the zone: {:?}",
+            h.bounds_of(a)
+        );
+    }
+
+    #[test]
+    fn a_shape_does_not_snap_to_itself() {
+        // Its own edges sit exactly under it, so if the selection contributed
+        // targets every small drag would be pulled straight back to zero and
+        // the shape could not be nudged at all.
+        //
+        // The document holds *only* the selected shape, so a self-snap is the
+        // one thing that could move it off the expected position.
+        let mut doc = Document::new();
+        let a = doc.add(Shape::path(Rect::new(0.0, 0.0, 20.0, 20.0).to_path(0.01)));
+        let mut h = Harness::new(doc);
+        h.selection.set(vec![a]);
+        let mut h = h.with_shape_snapping();
+        assert!(
+            h.snap_targets.xs.is_empty() && h.snap_targets.ys.is_empty(),
+            "the selection offered itself as a target"
+        );
+
+        // 2mm — inside the 4mm snap radius, so a self-snap would swallow it.
+        drag_selection(&mut h, Vec2::new(0.0, 2.0), 3, PLAIN);
+
+        assert!(
+            (h.bounds_of(a).y0 - 2.0).abs() < 1e-9,
+            "pinned by its own edges: {:?}",
+            h.bounds_of(a)
+        );
+    }
 
     #[test]
     fn clicking_an_outline_selects_it() {

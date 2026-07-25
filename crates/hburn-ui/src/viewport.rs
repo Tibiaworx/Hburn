@@ -23,6 +23,7 @@ pub struct CanvasState<'a> {
     pub toolpath: Option<&'a Toolpath>,
     pub preview_limit: Option<usize>,
     pub show_travels: bool,
+    pub snap: &'a crate::snap::SnapSettings,
 }
 
 /// Zoom sensitivity per unit of scroll delta.
@@ -234,12 +235,20 @@ impl Viewport {
             .input(|i| i.pointer.press_origin())
             .map_or(world, to_world);
 
+        // Targets are rebuilt each frame from the unselected shapes. Cheap
+        // relative to everything else the frame does, and it means a shape
+        // deleted or hidden mid-drag stops being a target immediately.
+        let targets =
+            crate::snap::SnapTargets::build(state.doc, state.selection, self.bed, state.snap);
+
         let mut ctx = ToolContext {
             doc: state.doc,
             selection: state.selection,
             world,
             modifiers,
             px_per_mm: self.camera.px_per_mm,
+            snap: state.snap,
+            snap_targets: &targets,
         };
 
         let mut actions = Vec::new();
