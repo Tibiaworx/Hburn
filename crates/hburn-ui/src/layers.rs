@@ -96,7 +96,25 @@ impl LayersPanel {
         let is_tool = layer.is_tool_layer();
         let name = layer.name();
 
-        ui.horizontal(|ui| {
+        let mut toggle = false;
+        // Wrapped, and the disclosure comes first. As the last item in a
+        // non-wrapping row it could be pushed past the panel edge by a long
+        // layer name, and egui clips interaction as well as painting — leaving
+        // an expanded layer with no way to close it.
+        ui.horizontal_wrapped(|ui| {
+            let expanded = self.selected == Some(index);
+            if ui
+                .button(if expanded { "⏷" } else { "⏵" })
+                .on_hover_text(if expanded {
+                    "Hide cut settings"
+                } else {
+                    "Show cut settings"
+                })
+                .clicked()
+            {
+                toggle = true;
+            }
+
             // The swatch is the colour picker. Layer colour is stored linear —
             // it goes straight to the shader — while egui's picker works in
             // sRGB bytes, so both directions go through the conversion rather
@@ -117,7 +135,18 @@ impl LayersPanel {
                 changed = true;
             }
 
-            ui.monospace(&name);
+            // The name toggles too: a 20px chevron is a small target for
+            // something reached for constantly.
+            if ui
+                .add(
+                    egui::Label::new(egui::RichText::new(&name).monospace())
+                        .sense(egui::Sense::click()),
+                )
+                .on_hover_text("Show or hide cut settings")
+                .clicked()
+            {
+                toggle = true;
+            }
 
             // Mode in the row, not just inside the expander: Fill and Line are
             // wildly different amounts of machine time, and which one a layer
@@ -145,12 +174,15 @@ impl LayersPanel {
                 "{shape_count} shape{}",
                 if shape_count == 1 { "" } else { "s" }
             ));
-
-            let expanded = self.selected == Some(index);
-            if ui.button(if expanded { "⏷" } else { "⏵" }).clicked() {
-                self.selected = if expanded { None } else { Some(index) };
-            }
         });
+
+        if toggle {
+            self.selected = if self.selected == Some(index) {
+                None
+            } else {
+                Some(index)
+            };
+        }
 
         if self.selected == Some(index) && !is_tool {
             self.material_row(ui, doc, index, materials, machine, actions);

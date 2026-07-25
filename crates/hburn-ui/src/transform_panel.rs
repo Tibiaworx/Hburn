@@ -65,12 +65,69 @@ impl TransformPanel {
             return actions;
         };
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.weak(format!(
                 "{} shape{}",
                 selection.len(),
                 if selection.len() == 1 { "" } else { "s" }
             ));
+
+            // Cut settings live on the *layer*, not the shape — so this is how
+            // one part gets different speed and power from another. Without it
+            // everything imported or drawn stays on layer 0 and there is only
+            // ever one set of settings to edit.
+            ui.separator();
+            ui.label("Layer");
+
+            // The layers the selection is already on. Shown rather than assumed
+            // to be one, because a mixed selection has no single answer.
+            let mut layers: Vec<u8> = selection
+                .ids()
+                .iter()
+                .filter_map(|&id| doc.get(id).map(|s| s.layer))
+                .collect();
+            layers.sort_unstable();
+            layers.dedup();
+
+            let current = layers.first().copied().unwrap_or(0);
+            let shown = if layers.len() > 1 {
+                // No single answer, and picking one of them to display would
+                // imply the whole selection is on it.
+                "Mixed".to_string()
+            } else {
+                doc.layer(current).map_or_else(
+                    || format!("{current:02}"),
+                    |l| format!("{} · {}", l.name(), l.settings.mode.label()),
+                )
+            };
+
+            egui::ComboBox::from_id_salt("hburn-shape-layer")
+                .width(150.0)
+                .selected_text(shown)
+                .show_ui(ui, |ui| {
+                    for index in 0..hburn_doc::TOTAL_LAYERS {
+                        let index = u8::try_from(index).unwrap_or(0);
+                        let Some(layer) = doc.layer(index) else {
+                            continue;
+                        };
+                        let count = doc.iter().filter(|(_, s)| s.layer == index).count();
+                        let label = format!(
+                            "{} · {}{}",
+                            layer.name(),
+                            layer.settings.mode.label(),
+                            if count > 0 {
+                                format!("  ({count})")
+                            } else {
+                                String::new()
+                            }
+                        );
+                        if ui.selectable_label(layers == [index], label).clicked() {
+                            actions.push(ToolAction::Edit(Box::new(
+                                hburn_doc::SetShapeLayer::new(selection.ids().to_vec(), index),
+                            )));
+                        }
+                    }
+                });
         });
 
         let mut requested: Option<(Field, f64)> = None;
