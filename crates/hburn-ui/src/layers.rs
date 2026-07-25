@@ -204,17 +204,28 @@ impl LayersPanel {
         machine: &str,
         actions: &mut Vec<MaterialAction>,
     ) {
+        // Which saved material this layer is currently on, found by comparing
+        // the settings themselves rather than remembering what was last
+        // clicked. Nothing to keep in sync, and it self-corrects: nudge a
+        // slider and the box says Custom, because that is now the truth.
+        let applied = doc
+            .layer(index)
+            .and_then(|layer| applied_material(materials, &layer.settings));
+
         ui.horizontal_wrapped(|ui| {
             ui.label("Material");
 
             egui::ComboBox::from_id_salt(("hburn-material", index))
                 .width(190.0)
-                .selected_text(if materials.is_empty() {
-                    "None saved".to_string()
-                } else {
-                    "Load…".to_string()
+                .selected_text(match (applied, materials.is_empty()) {
+                    (Some(name), _) => name.to_string(),
+                    (None, true) => "None saved".to_string(),
+                    (None, false) => "Custom".to_string(),
                 })
                 .show_ui(ui, |ui| {
+                    if materials.is_empty() {
+                        ui.weak("Nothing saved yet");
+                    }
                     for material in materials.iter() {
                         // Settings tuned on another machine transfer
                         // arithmetically but not physically — power is stored
@@ -228,20 +239,22 @@ impl LayersPanel {
                             material.name.clone()
                         };
 
-                        let response = ui.selectable_label(false, label).on_hover_text(format!(
-                            "{}{}{}",
-                            material.summary(),
-                            if material.thickness_mm > 0.0 {
-                                format!("\n{:.1} mm stock", material.thickness_mm)
-                            } else {
-                                String::new()
-                            },
-                            if material.notes.is_empty() {
-                                String::new()
-                            } else {
-                                format!("\n{}", material.notes)
-                            }
-                        ));
+                        let response = ui
+                            .selectable_label(applied == Some(material.name.as_str()), label)
+                            .on_hover_text(format!(
+                                "{}{}{}",
+                                material.summary(),
+                                if material.thickness_mm > 0.0 {
+                                    format!("\n{:.1} mm stock", material.thickness_mm)
+                                } else {
+                                    String::new()
+                                },
+                                if material.notes.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!("\n{}", material.notes)
+                                }
+                            ));
                         if response.clicked() {
                             actions.push(MaterialAction::Apply {
                                 layer: index,
@@ -250,22 +263,23 @@ impl LayersPanel {
                             ui.close();
                         }
                     }
-
-                    if !materials.is_empty() {
-                        ui.separator();
-                    }
-                    for material in materials.iter() {
-                        if ui
-                            .selectable_label(false, format!("Delete {}", material.name))
-                            .clicked()
-                        {
-                            actions.push(MaterialAction::Delete {
-                                name: material.name.clone(),
-                            });
-                            ui.close();
-                        }
-                    }
                 });
+
+            // Deleting the one that is showing, rather than a second copy of
+            // the whole list inside the dropdown.
+            if ui
+                .add_enabled(applied.is_some(), egui::Button::new("Delete"))
+                .on_hover_text(match applied {
+                    Some(name) => format!("Remove {name} from the library"),
+                    None => "Load a material first".to_string(),
+                })
+                .clicked()
+                && let Some(name) = applied
+            {
+                actions.push(MaterialAction::Delete {
+                    name: name.to_string(),
+                });
+            }
 
             ui.add(
                 egui::TextEdit::singleline(&mut self.new_material)
@@ -565,6 +579,26 @@ impl LayersPanel {
     }
 }
 
+/// The saved material whose settings these are, if any.
+///
+/// Identity rather than remembered state: a "last applied" field would have to
+/// be cleared every time a slider moved, and any path that forgot would leave
+/// the box naming a material the layer is no longer on — which for cut settings
+/// is a lie about what the machine will do.
+///
+/// Exact comparison is right here despite the floats. Applying copies the
+/// numbers verbatim, so a match is bit-identical; anything else genuinely is
+/// custom.
+fn applied_material<'a>(
+    materials: &'a hburn_doc::MaterialLibrary,
+    settings: &hburn_doc::CutSettings,
+) -> Option<&'a str> {
+    materials
+        .iter()
+        .find(|m| &m.settings == settings)
+        .map(|m| m.name.as_str())
+}
+
 /// What each dither mode is good for, in one line.
 fn dither_hint(mode: DitherMode) -> &'static str {
     match mode {
@@ -598,4 +632,77 @@ fn power_slider(ui: &mut egui::Ui, value: &mut f64) -> bool {
         return true;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hburn_doc::{CutSettings, Material, MaterialLibrary};
+
+    fn library() -> MaterialLibrary {
+        let mut library = MaterialLibrary::new();
+        library.insert(Material::new(
+            "3mm ply",
+            "Diode",
+            CutSettings {
+                speed: 320.0,
+                max_power: 0.85,
+                ..Default::default()
+            },
+        ));
+        library.insert(Material::new(
+            "Card",
+            "Diode",
+            CutSettings {
+                speed: 1200.0,
+                max_power: 0.25,
+                ..Default::default()
+            },
+        ));
+        library
+    }
+
+    #[test]
+    fn the_box_names_the_material_that_was_loaded() {
+        // The bug this fixes: the dropdown said "Load…" forever, so applying a
+        // material looked like it had done nothing.
+        let library = library();
+        let loaded = library.get("3mm ply").expect("present").settings.clone();
+        assert_eq!(applied_material(&library, &loaded), Some("3mm ply"));
+    }
+
+    #[test]
+    fn changing_a_setting_makes_it_custom_again() {
+        // Otherwise the box keeps naming a material the layer is no longer on,
+        // which for cut settings is a lie about what the machine will do.
+        let library = library();
+        let mut settings = library.get("3mm ply").expect("present").settings.clone();
+        settings.speed += 1.0;
+        assert_eq!(applied_material(&library, &settings), None);
+    }
+
+    #[test]
+    fn an_unrelated_layer_matches_nothing() {
+        assert_eq!(applied_material(&library(), &CutSettings::default()), None);
+    }
+
+    #[test]
+    fn an_empty_library_matches_nothing() {
+        let settings = CutSettings::default();
+        assert_eq!(applied_material(&MaterialLibrary::new(), &settings), None);
+    }
+
+    #[test]
+    fn every_field_participates_in_the_match() {
+        // A material differing only in pass count is a different material: two
+        // passes at 85% is not one pass at 85%.
+        let library = library();
+        let mut settings = library.get("3mm ply").expect("present").settings.clone();
+        settings.passes += 1;
+        assert_eq!(applied_material(&library, &settings), None);
+
+        let mut settings = library.get("3mm ply").expect("present").settings.clone();
+        settings.air_assist = !settings.air_assist;
+        assert_eq!(applied_material(&library, &settings), None);
+    }
 }
