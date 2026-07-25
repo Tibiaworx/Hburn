@@ -265,6 +265,39 @@ impl Polyline {
             *p += delta;
         }
     }
+
+    /// Shortest distance from `p` to this polyline's outline.
+    ///
+    /// Measures to the *outline*, never the interior: clicking inside an
+    /// unfilled rectangle should not select it, because on a laser canvas an
+    /// unfilled shape is a path to cut, not a region. Returns infinity for an
+    /// empty polyline.
+    #[must_use]
+    pub fn distance_to_point(&self, p: Point) -> f64 {
+        match self.points.len() {
+            0 => f64::INFINITY,
+            1 => (self.points[0] - p).hypot(),
+            _ => self
+                .segments()
+                .map(|(a, b)| distance_to_segment(p, a, b))
+                .fold(f64::INFINITY, f64::min),
+        }
+    }
+}
+
+/// Shortest distance from `p` to the segment `a`-`b`.
+#[must_use]
+pub fn distance_to_segment(p: Point, a: Point, b: Point) -> f64 {
+    let ab = b - a;
+    let length_squared = ab.hypot2();
+    if length_squared <= EPSILON {
+        return (p - a).hypot();
+    }
+    // Project onto the segment and clamp, so the nearest point is an endpoint
+    // when the projection falls outside.
+    let t = ((p - a).dot(ab) / length_squared).clamp(0.0, 1.0);
+    let closest = a + ab * t;
+    (p - closest).hypot()
 }
 
 #[cfg(test)]
@@ -373,6 +406,48 @@ mod tests {
         let cx = u.points.iter().map(|p| p.x).sum::<f64>() / n;
         let cy = u.points.iter().map(|p| p.y).sum::<f64>() / n;
         assert!(!u.contains_point(Point::new(cx, cy)));
+    }
+
+    #[test]
+    fn distance_measures_to_the_outline_not_the_interior() {
+        // Clicking the middle of an unfilled rectangle must not count as a hit:
+        // on a laser canvas an unfilled shape is a path to cut, not a region.
+        let sq = unit_square_ccw();
+        assert!((sq.distance_to_point(Point::new(5.0, 5.0)) - 5.0).abs() < 1e-9);
+        assert!(
+            sq.distance_to_point(Point::new(5.0, 0.0)) < 1e-9,
+            "on the edge"
+        );
+        assert!((sq.distance_to_point(Point::new(-3.0, 5.0)) - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn distance_clamps_to_segment_endpoints() {
+        // A point beyond a segment's end is nearest that endpoint, not the
+        // infinite line the segment lies on.
+        let line = Polyline::from_points([Point::new(0.0, 0.0), Point::new(10.0, 0.0)], false);
+        assert!((line.distance_to_point(Point::new(20.0, 0.0)) - 10.0).abs() < 1e-9);
+        assert!((line.distance_to_point(Point::new(-5.0, 0.0)) - 5.0).abs() < 1e-9);
+        // A diagonal offset from the far endpoint.
+        let d = line.distance_to_point(Point::new(13.0, 4.0));
+        assert!((d - 5.0).abs() < 1e-9, "got {d}");
+    }
+
+    #[test]
+    fn distance_handles_degenerate_polylines() {
+        assert_eq!(
+            Polyline::new(false).distance_to_point(Point::new(1.0, 1.0)),
+            f64::INFINITY
+        );
+        let dot = Polyline::from_points([Point::new(3.0, 4.0)], false);
+        assert!((dot.distance_to_point(Point::new(0.0, 0.0)) - 5.0).abs() < 1e-9);
+
+        // A zero-length segment must not divide by zero.
+        let doubled = Polyline {
+            points: vec![Point::new(1.0, 1.0), Point::new(1.0, 1.0)],
+            closed: false,
+        };
+        assert!(doubled.distance_to_point(Point::new(1.0, 5.0)).is_finite());
     }
 
     #[test]

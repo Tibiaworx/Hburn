@@ -19,8 +19,17 @@
 //! resurrected slot to an unrelated object.
 
 pub mod document;
+pub mod edit;
 pub mod image;
 pub mod layer;
+pub mod select;
+
+pub use select::{SelectMode, Selection};
+
+pub use edit::{
+    AddShapes, DeleteShapes, Edit, History, SetCutSettingsEdit, SetImageAdjustments, SetShapeLayer,
+    TransformShapes,
+};
 
 pub use document::{
     Document, DocumentMeta, Geometry, ImageAdjustments, ImageId, SCHEMA_VERSION, Shape, ShapeId,

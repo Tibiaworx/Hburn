@@ -31,7 +31,7 @@ pub use kurbo::{
 
 pub use containment::{ContainmentTree, NodeId};
 pub use flatten::{flatten_bezpath, flatten_bezpath_into};
-pub use polyline::Polyline;
+pub use polyline::{Polyline, distance_to_segment};
 pub use units::{MACHINE_TOLERANCE_MM, Unit, render_tolerance};
 
 /// Absolute tolerance below which two coordinates are considered the same point.
