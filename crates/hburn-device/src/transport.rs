@@ -42,6 +42,26 @@ pub trait Transport: Send {
     fn description(&self) -> String;
 }
 
+/// Turn a failure to open a port into something the operator can act on.
+///
+/// On Linux the serial nodes are owned by a group — `dialout` on Debian and
+/// Ubuntu, `uucp` on Arch and Fedora — and a fresh install leaves the user out
+/// of it. The resulting `Permission denied` is otherwise a dead end, and the
+/// usual next step is `sudo`, which is the wrong fix: it runs a laser
+/// controller as root to work around a group membership.
+fn explain_open_failure(path: &str, e: serialport::Error) -> TransportError {
+    #[cfg(target_os = "linux")]
+    if e.kind() == serialport::ErrorKind::Io(std::io::ErrorKind::PermissionDenied) {
+        return TransportError::Serial(format!(
+            "permission denied opening {path}. Add yourself to the group that owns \
+             it — `sudo usermod -aG dialout $USER` on Debian/Ubuntu, `uucp` on \
+             Arch/Fedora — then log out and back in. Do not run Hburn as root."
+        ));
+    }
+    let _ = path;
+    e.into()
+}
+
 /// A serial port, the common case for GRBL boards.
 pub struct SerialTransport {
     port: Box<dyn serialport::SerialPort>,
@@ -60,7 +80,8 @@ impl SerialTransport {
             .stop_bits(serialport::StopBits::One)
             .parity(serialport::Parity::None)
             .flow_control(serialport::FlowControl::None)
-            .open()?;
+            .open()
+            .map_err(|e| explain_open_failure(path, e))?;
         Ok(Self {
             port,
             description: format!("{path} @ {baud}"),
@@ -89,11 +110,74 @@ impl Transport for SerialTransport {
     }
 }
 
+/// Whether a `/dev/ttyS*` node is backed by a real UART.
+///
+/// Linux registers 32 legacy 8250 nodes whether or not the hardware exists, so
+/// an unfiltered enumeration buries the one port the operator wants under three
+/// dozen that can never answer. `/sys/class/tty/<name>/type` is the UART type
+/// from the kernel: `0` is `PORT_UNKNOWN`, i.e. nothing probed there. Anything
+/// else is a real chip and stays in the list.
+///
+/// Only `ttyS*` is judged this way. USB adapters get their node created on plug,
+/// so their existence is already evidence.
+#[cfg(target_os = "linux")]
+fn is_real_uart(port_name: &str) -> bool {
+    let Some(node) = port_name.strip_prefix("/dev/") else {
+        return true;
+    };
+    if !node.starts_with("ttyS") {
+        return true;
+    }
+    // Unreadable sysfs means we cannot prove it is phantom, so keep it: hiding
+    // a port the operator can see is worse than showing one that cannot open.
+    match std::fs::read_to_string(format!("/sys/class/tty/{node}/type")) {
+        Ok(t) => t.trim() != "0",
+        Err(_) => true,
+    }
+}
+
+/// Sort key that orders `ttyS2` before `ttyS19`.
+///
+/// Port names are letters followed by an index, and a plain lexical sort
+/// scatters the numbers. Splitting the trailing digits off puts them in the
+/// order the operator expects to read them in.
+fn port_sort_key(port_name: &str) -> (String, u32) {
+    let digits = port_name.len() - port_name.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+    let (stem, index) = port_name.split_at(port_name.len() - digits);
+    (stem.to_string(), index.parse().unwrap_or(0))
+}
+
 /// Enumerate serial ports available on this machine.
+///
+/// USB adapters come first. A GRBL board is almost always a CH340, FTDI or
+/// native-CDC device, so the port most likely to be the machine is the one
+/// already selected when the console opens.
 pub fn list_ports() -> Vec<String> {
-    serialport::available_ports()
-        .map(|ports| ports.into_iter().map(|p| p.port_name).collect())
-        .unwrap_or_default()
+    let Ok(ports) = serialport::available_ports() else {
+        return Vec::new();
+    };
+
+    let mut ports: Vec<_> = ports
+        .into_iter()
+        .filter(|p| {
+            #[cfg(target_os = "linux")]
+            {
+                is_real_uart(&p.port_name)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = p;
+                true
+            }
+        })
+        .map(|p| {
+            let is_usb = matches!(p.port_type, serialport::SerialPortType::UsbPort(_));
+            (!is_usb, port_sort_key(&p.port_name), p.port_name)
+        })
+        .collect();
+
+    ports.sort();
+    ports.into_iter().map(|(_, _, name)| name).collect()
 }
 
 /// How the [`MockTransport`] should misbehave, for testing error handling.
@@ -732,6 +816,36 @@ mod tests {
             "square did not close: {p:?}"
         );
         assert!(!mock.laser_on(), "program left the laser on");
+    }
+
+    #[test]
+    fn ports_are_ordered_by_index_not_lexically() {
+        let mut names = ["/dev/ttyS10", "/dev/ttyS2", "/dev/ttyS1"];
+        names.sort_by_key(|n| port_sort_key(n));
+        assert_eq!(names, ["/dev/ttyS1", "/dev/ttyS2", "/dev/ttyS10"]);
+    }
+
+    #[test]
+    fn a_port_with_no_trailing_index_still_sorts() {
+        // Not every platform names ports with a number on the end.
+        assert_eq!(port_sort_key("/dev/ttyUSB0"), ("/dev/ttyUSB".into(), 0));
+        assert_eq!(port_sort_key("COM3"), ("COM".into(), 3));
+        assert_eq!(port_sort_key("/dev/rfcomm"), ("/dev/rfcomm".into(), 0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_legacy_uart_nodes_are_screened() {
+        // USB adapters exist only when plugged in, so they are never screened
+        // out — including when sysfs has nothing to say about them.
+        assert!(is_real_uart("/dev/ttyUSB0"));
+        assert!(is_real_uart("/dev/ttyACM0"));
+        // An unrecognised name is kept rather than guessed at.
+        assert!(is_real_uart("/dev/rfcomm0"));
+        assert!(is_real_uart("COM3"));
+        // A ttyS node that sysfs knows nothing about is kept too: absent
+        // evidence is not evidence that the port is phantom.
+        assert!(is_real_uart("/dev/ttyS9999"));
     }
 
     #[test]

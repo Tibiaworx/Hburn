@@ -15,9 +15,100 @@ toolpaths, and stream them to the machine with live feedback.
 > No laser required to try it: **Simulator** in the console attaches a built-in GRBL 1.1
 > emulator that runs the whole workflow.
 
+Runs on Linux, Windows and macOS from one codebase. Linux ships as an
+[AppImage](#installing-on-linux); the two things worth reading before plugging a
+machine in are the [serial group](#talking-to-the-laser) and the desktop portal.
+
+## Installing on Linux
+
+Grab `Hburn-<version>-x86_64.AppImage` from the releases page and run it:
+
+```bash
+chmod +x Hburn-0.1.0-x86_64.AppImage
+./Hburn-0.1.0-x86_64.AppImage
+```
+
+No install step and no root. The AppImage bundles only the application itself —
+graphics and the display server come from the host, so it follows whatever the
+system already has rather than shipping a second copy that can disagree with the
+kernel driver.
+
+It needs, from the distribution:
+
+- **A GPU driver.** The canvas is wgpu, which prefers Vulkan and falls back to
+  OpenGL, so a stock Mesa install is enough. For the Vulkan path:
+  `mesa-vulkan-drivers` (Debian/Ubuntu, Fedora) or `vulkan-radeon` /
+  `vulkan-intel` / `nvidia-utils` (Arch). `vulkaninfo --summary` says whether it
+  is there. Pin the choice with `WGPU_BACKEND=gl` or `=vulkan` if the driver
+  picked automatically turns out to be the flaky one.
+- **`xdg-desktop-portal`, plus a backend** (`xdg-desktop-portal-gtk`, `-kde` or
+  `-gnome`). This is what draws the Open and Save dialogs; without it the file
+  menu opens nothing. Every mainstream desktop installs it already.
+
+### Talking to the laser
+
+Serial devices belong to a group, and a fresh account is not in it. Without
+that, Connect fails with a permission error:
+
+```bash
+sudo usermod -aG dialout $USER   # Debian, Ubuntu, Mint
+sudo usermod -aG uucp $USER      # Arch, Fedora, openSUSE
+```
+
+Log out and back in — group membership is picked up at login, so a new terminal
+is not enough. Confirm with `groups`.
+
+**Do not run Hburn with `sudo` to get around this.** It works, and it means the
+process driving a device that can start a fire is running as root, with its
+settings written to root's home where the next normal launch will not find them.
+
+GRBL boards enumerate as `/dev/ttyUSB*` (CH340, FTDI) or `/dev/ttyACM*` (native
+USB, e.g. an Arduino Uno clone). The console lists USB adapters first, so the
+machine is usually already selected when the panel opens. Legacy `/dev/ttyS*`
+nodes that the kernel never probed are hidden — Linux registers 32 of them
+whether the hardware exists or not, and an unfiltered list buries the real port.
+
+### Where settings live
+
+Both honour the XDG variables, so a machine that relocates them is followed
+rather than overridden.
+
+| What | Path |
+|---|---|
+| Material library | `${XDG_CONFIG_HOME:-~/.config}/Hburn/materials.json` |
+| Window layout and app state | `${XDG_DATA_HOME:-~/.local/share}/hburn/app.ron` |
+
+The capitalisation really does differ between the two: eframe lowercases the
+application name when it derives its own state directory, and the material
+library does not go through eframe.
+
+### Wayland and X11
+
+One binary handles both. winit chooses at startup from the standard environment
+variables, preferring Wayland when `WAYLAND_DISPLAY` is set. To fall back to
+X11 — worth trying first if the window misbehaves under a compositor — clear it
+for the one run, which sends it through XWayland:
+
+```bash
+WAYLAND_DISPLAY= ./Hburn-0.1.0-x86_64.AppImage
+```
+
+(There is no `WINIT_UNIX_BACKEND` any more; winit dropped it in 0.29 in favour
+of the variables above.)
+
 ## Building
 
 Requires Rust 1.93+.
+
+On Linux, the serial layer enumerates ports through udev, so its headers have to
+be present. Nothing else is needed — the file dialogs go through the desktop
+portal over D-Bus rather than linking GTK:
+
+```bash
+sudo apt install build-essential pkg-config libudev-dev     # Debian, Ubuntu
+sudo dnf install gcc pkgconf-pkg-config systemd-devel       # Fedora
+sudo pacman -S base-devel pkgconf systemd-libs              # Arch
+```
 
 ```bash
 cargo run -p hburn-app
@@ -44,6 +135,26 @@ cargo run -p hburn-app -- drawing.svg
 ```bash
 cargo test --workspace
 ```
+
+### Packaging the AppImage
+
+Needs [appimagetool](https://github.com/AppImage/appimagetool/releases) on
+`PATH`. Writes `dist/Hburn-<version>-x86_64.AppImage`:
+
+```bash
+packaging/linux/build-appimage.sh
+```
+
+Pass `--skip-build` to package a binary already in `target/release`. The
+AppDir under `packaging/linux/` also holds the `.desktop` entry and the
+`application/x-hburn` MIME type, so an integrated AppImage picks up `.hburn`
+files by double-click.
+
+Deliberately, nothing is bundled but the binary. Everything it links against —
+libc, libudev, libcap — is on the AppImage excludelist and comes from the host,
+and the graphics stack is `dlopen`ed at run time. Bundling a Vulkan loader or a
+libudev is how an AppImage ends up newer than the kernel driver it has to talk
+to.
 
 ## Architecture
 

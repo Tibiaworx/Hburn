@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Hburn
+GenericName=Laser Design and Control
+Comment=Design artwork, generate toolpaths and stream them to a GRBL laser
+Exec=hburn %f
+TryExec=hburn
+Icon=hburn
+Terminal=false
+Categories=Graphics;Engineering;2DGraphics;VectorGraphics;
+Keywords=laser;engraver;cutter;GRBL;gcode;CNC;
+MimeType=application/x-hburn;image/svg+xml;
+StartupNotify=true
+StartupWMClass=Hburn

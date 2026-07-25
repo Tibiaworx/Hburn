@@ -210,7 +210,10 @@ mod tests {
     fn saving_clears_the_marker_and_names_the_window() {
         let mut p = Project::new();
         p.touch();
-        p.mark_saved(PathBuf::from(r"C:\work\lamp.hburn"));
+        // Built with `join` rather than a literal: a hard-coded `C:\work\...`
+        // has no directory separator on Linux, so `file_name` hands back the
+        // whole string and the test fails everywhere but Windows.
+        p.mark_saved(PathBuf::from("work").join("lamp.hburn"));
 
         assert!(!p.is_dirty());
         assert_eq!(p.title(), "lamp.hburn — Hburn");

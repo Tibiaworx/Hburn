@@ -27,3 +27,11 @@ crossbeam-channel.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 log.workspace = true
+
+# Pulls in winit's X11 and Wayland backends. Not referenced from code — it is
+# here for the feature flags alone, which is why it is scoped to the targets
+# that need them. It belongs to this crate rather than to `hburn-app` because
+# this is the crate that depends on eframe: put it further up and
+# `cargo build -p hburn-ui` has no backend and fails to compile winit.
+[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly"))'.dependencies]
+egui-winit.workspace = true

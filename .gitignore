@@ -11,6 +11,8 @@ desktop.ini
 
 # Local runtime artefacts
 /out
+# Packaging output, and the AppDir staged on the way to it.
+/dist
 *.nc
 *.gcode
 !tests/**/*.gcode

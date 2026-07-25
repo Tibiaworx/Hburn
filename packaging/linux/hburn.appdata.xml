@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.hburn.Hburn</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT OR Apache-2.0</project_license>
+  <name>Hburn</name>
+  <summary>Laser design and control for GRBL-class controllers</summary>
+
+  <description>
+    <p>
+      Hburn is a native laser design and control suite for GRBL-family firmware:
+      classic GRBL 1.1, grblHAL and FluidNC. One application for the whole job —
+      design the artwork, assign per-layer cut settings, generate optimized
+      toolpaths, and stream them to the machine with live feedback.
+    </p>
+    <p>
+      No laser is required to try it: the console has a built-in GRBL 1.1
+      emulator that runs the whole workflow.
+    </p>
+  </description>
+
+  <launchable type="desktop-id">hburn.desktop</launchable>
+  <provides>
+    <binary>hburn</binary>
+  </provides>
+
+  <categories>
+    <category>Graphics</category>
+    <category>Engineering</category>
+  </categories>
+
+  <content_rating type="oars-1.1"/>
+
+  <releases>
+    <release version="0.1.0"/>
+  </releases>
+</component>

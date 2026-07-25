@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- MIME type for Hburn project files, so the desktop associates .hburn with
+     the application and "Open With" offers it. -->
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-hburn">
+    <comment>Hburn project</comment>
+    <glob pattern="*.hburn"/>
+    <!-- The format is JSON, so without a weight the JSON sniffer wins and the
+         file opens in a text editor instead. -->
+    <glob pattern="*.HBURN"/>
+    <icon name="hburn"/>
+  </mime-type>
+</mime-info>

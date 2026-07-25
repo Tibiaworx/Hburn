@@ -1,0 +1,16 @@
+#!/bin/sh
+# AppImage entry point.
+#
+# Deliberately thin. The binary links only against libc, libm, libgcc_s,
+# libudev and libcap — all of which the AppImage excludelist says to take from
+# the host — and it reaches the GPU and the display server through libraries it
+# dlopen()s at run time (libvulkan.so.1, libX11, libwayland-client). Setting
+# LD_LIBRARY_PATH into the bundle would shadow the host's graphics stack with
+# nothing, so we leave the loader alone.
+HERE="$(dirname "$(readlink -f "$0")")"
+
+# Let the desktop find the icon and the .hburn MIME type when the AppImage has
+# not been integrated by an installer.
+export XDG_DATA_DIRS="${HERE}/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+
+exec "${HERE}/usr/bin/hburn" "$@"

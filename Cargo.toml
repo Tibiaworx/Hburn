@@ -34,6 +34,16 @@ eframe = { version = "0.35", default-features = false, features = [
 ] }
 egui = "0.35"
 egui-wgpu = "0.35"
+# Linux/BSD windowing backends, enabled here rather than through eframe's own
+# `x11`/`wayland` features: those also forward to `egui_glow?`, which drags an
+# unpublished egui_glow 0.35 into resolution and fails the lock. Features are
+# additive, so switching them on via egui-winit reaches the same winit that
+# eframe uses. Without at least one, winit has no platform implementation to
+# compile against on those targets. Both, so one binary runs under either.
+egui-winit = { version = "0.35", default-features = false, features = [
+    "x11",
+    "wayland",
+] }
 egui_dock = "0.20"
 wgpu = "29"
 bytemuck = { version = "1.25", features = ["derive"] }
