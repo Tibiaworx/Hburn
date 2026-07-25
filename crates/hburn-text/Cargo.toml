@@ -1,0 +1,15 @@
+[package]
+name = "hburn-text"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Text shaping and glyph outline extraction for Hburn"
+
+[dependencies]
+hburn-geom.workspace = true
+fontdb.workspace = true
+rustybuzz.workspace = true
+ttf-parser.workspace = true
+serde.workspace = true
+log.workspace = true

@@ -9,6 +9,7 @@ description = "egui front-end for Hburn: panels, tools and viewport interaction"
 [dependencies]
 hburn-geom.workspace = true
 hburn-doc.workspace = true
+hburn-text.workspace = true
 hburn-device.workspace = true
 hburn-render.workspace = true
 hburn-import.workspace = true

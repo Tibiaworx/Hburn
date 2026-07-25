@@ -342,6 +342,68 @@ impl Edit for AddShapes {
     }
 }
 
+/// Replace a text run's content, font or size.
+///
+/// Carries the resolved outline alongside the spec because shaping needs a font
+/// library, which the document deliberately does not own — the caller resolves
+/// it once and hands both over together, so the two can never disagree.
+#[derive(Debug)]
+pub struct SetText {
+    id: ShapeId,
+    /// The state this edit installs; swapped with the shape's on every
+    /// apply/revert, which makes the two directions the same operation.
+    staged: (hburn_text::TextSpec, hburn_geom::BezPath),
+}
+
+impl SetText {
+    #[must_use]
+    pub fn new(id: ShapeId, spec: hburn_text::TextSpec, outline: hburn_geom::BezPath) -> Self {
+        Self {
+            id,
+            staged: (spec, outline),
+        }
+    }
+
+    /// Exchange the shape's text with the staged one.
+    fn swap(&mut self, doc: &mut Document) {
+        let Some(shape) = doc.get_mut(self.id) else {
+            return;
+        };
+        let Some(current) = shape.text_spec().cloned() else {
+            return;
+        };
+        let previous_outline = match &shape.geometry {
+            crate::Geometry::Text { outline, .. } => outline.clone(),
+            _ => return,
+        };
+        let (spec, outline) = std::mem::replace(&mut self.staged, (current, previous_outline));
+        shape.set_text(spec, outline);
+    }
+}
+
+impl Edit for SetText {
+    fn apply(&mut self, doc: &mut Document) {
+        self.swap(doc);
+    }
+
+    fn revert(&mut self, doc: &mut Document) {
+        self.swap(doc);
+    }
+
+    fn label(&self) -> String {
+        "Edit text".to_string()
+    }
+
+    fn coalesce(&mut self, next: &dyn Edit) -> bool {
+        // Typing is a stream of one-character edits; without merging, undo
+        // would walk back through the text letter by letter.
+        let Some(next) = (next as &dyn std::any::Any).downcast_ref::<Self>() else {
+            return false;
+        };
+        next.id == self.id
+    }
+}
+
 /// Move shapes to a different layer.
 #[derive(Debug)]
 pub struct SetShapeLayer {

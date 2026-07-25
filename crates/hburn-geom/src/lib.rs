@@ -22,6 +22,7 @@
 pub mod containment;
 pub mod flatten;
 pub mod polyline;
+pub mod primitives;
 pub mod units;
 
 pub use kurbo::{
@@ -32,6 +33,9 @@ pub use kurbo::{
 pub use containment::{ContainmentTree, NodeId};
 pub use flatten::{flatten_bezpath, flatten_bezpath_into};
 pub use polyline::{Polyline, distance_to_segment};
+pub use primitives::{
+    MAX_POLYGON_SIDES, MIN_POLYGON_SIDES, ellipse_path, is_closed, rect_path, regular_polygon_path,
+};
 pub use units::{MACHINE_TOLERANCE_MM, Unit, render_tolerance};
 
 /// Absolute tolerance below which two coordinates are considered the same point.

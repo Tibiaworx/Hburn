@@ -41,6 +41,18 @@ pub enum Geometry {
         /// copies of one photo can be tuned differently.
         adjustments: ImageAdjustments,
     },
+    /// Live text, still editable as a string.
+    ///
+    /// The outline is a cache, not the source of truth, and is deliberately not
+    /// serialized: fonts differ between machines, so a project opened elsewhere
+    /// must re-shape against whatever is installed there rather than replay
+    /// contours from a font that is missing. [`Document::rebuild_text`] does
+    /// that after loading.
+    Text {
+        spec: hburn_text::TextSpec,
+        #[serde(skip)]
+        outline: BezPath,
+    },
 }
 
 /// Tonal adjustments for an image.
@@ -141,7 +153,7 @@ impl Shape {
     pub fn image_id(&self) -> Option<ImageId> {
         match self.geometry {
             Geometry::Image { image, .. } => Some(image),
-            Geometry::Path(_) => None,
+            Geometry::Path(_) | Geometry::Text { .. } => None,
         }
     }
 
@@ -150,7 +162,7 @@ impl Shape {
     pub fn adjustments(&self) -> Option<ImageAdjustments> {
         match self.geometry {
             Geometry::Image { adjustments, .. } => Some(adjustments),
-            Geometry::Path(_) => None,
+            Geometry::Path(_) | Geometry::Text { .. } => None,
         }
     }
 
@@ -158,7 +170,7 @@ impl Shape {
     pub fn adjustments_mut(&mut self) -> Option<&mut ImageAdjustments> {
         match &mut self.geometry {
             Geometry::Image { adjustments, .. } => Some(adjustments),
-            Geometry::Path(_) => None,
+            Geometry::Path(_) | Geometry::Text { .. } => None,
         }
     }
 
@@ -177,6 +189,40 @@ impl Shape {
         match &self.geometry {
             Geometry::Path(p) => self.transform * p.clone(),
             Geometry::Image { .. } => self.transform * unit_square(),
+            Geometry::Text { outline, .. } => self.transform * outline.clone(),
+        }
+    }
+
+    /// The text this shape holds, if it is text.
+    #[must_use]
+    pub fn text_spec(&self) -> Option<&hburn_text::TextSpec> {
+        match &self.geometry {
+            Geometry::Text { spec, .. } => Some(spec),
+            _ => None,
+        }
+    }
+
+    /// Replace the text and its cached outline together.
+    ///
+    /// Both at once, deliberately: the outline is derived from the spec, and
+    /// letting them be set separately is how they end up disagreeing.
+    pub fn set_text(&mut self, new_spec: hburn_text::TextSpec, new_outline: BezPath) {
+        if let Geometry::Text { spec, outline } = &mut self.geometry {
+            *spec = new_spec;
+            *outline = new_outline;
+        }
+    }
+
+    /// A text shape with its outline already resolved.
+    #[must_use]
+    pub fn text(spec: hburn_text::TextSpec, outline: BezPath) -> Self {
+        Self {
+            geometry: Geometry::Text { spec, outline },
+            transform: Affine::IDENTITY,
+            layer: 0,
+            name: String::new(),
+            visible: true,
+            locked: false,
         }
     }
 
@@ -423,6 +469,32 @@ impl Document {
             return false;
         };
         b.x0 < 0.0 || b.y0 < 0.0 || b.x1 > self.meta.bed_width || b.y1 > self.meta.bed_height
+    }
+
+    /// Re-shape every text run against the fonts installed here.
+    ///
+    /// Must be called after loading a project: the outline cache is not saved,
+    /// so text arrives with no geometry until this runs. Returns the number of
+    /// runs whose requested family was not available, so the caller can say so
+    /// rather than letting the substitution pass unnoticed.
+    pub fn rebuild_text(&mut self, fonts: &hburn_text::FontLibrary) -> usize {
+        let available = fonts.families();
+        let mut substituted = 0;
+
+        for id in &self.order {
+            let Some(shape) = self.shapes.get_mut(*id) else {
+                continue;
+            };
+            let Geometry::Text { spec, outline } = &mut shape.geometry else {
+                continue;
+            };
+            if !spec.family.is_empty() && !available.iter().any(|f| f == &spec.family) {
+                substituted += 1;
+            }
+            *outline = fonts.outline(spec);
+        }
+
+        substituted
     }
 
     /// Move every shape so the document's lower-left corner lands on `origin`.

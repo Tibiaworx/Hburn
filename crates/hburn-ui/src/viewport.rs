@@ -26,6 +26,8 @@ pub struct CanvasState<'a> {
     pub snap: &'a crate::snap::SnapSettings,
     /// Where the job's anchor sits, when it has one.
     pub origin_marker: Option<Point>,
+    /// System fonts, for tools that create text.
+    pub fonts: &'a hburn_text::FontLibrary,
 }
 
 /// Zoom sensitivity per unit of scroll delta.
@@ -57,6 +59,11 @@ pub struct Viewport {
     /// Last frame's snap targets, kept so the guides can be drawn from the same
     /// set the drag was actually snapped against.
     snap_targets: crate::snap::SnapTargets,
+    /// Modifiers as of the last interaction pass.
+    ///
+    /// The preview has to agree with what release will produce, and Shift
+    /// changes that — so drawing reads the same modifiers the tool did.
+    last_modifiers: Modifiers,
 }
 
 impl Default for Viewport {
@@ -72,6 +79,7 @@ impl Default for Viewport {
             batch: LineBatch::new(),
             images: crate::image_cache::ImageCache::new(),
             snap_targets: crate::snap::SnapTargets::default(),
+            last_modifiers: Modifiers::default(),
         }
     }
 }
@@ -198,6 +206,15 @@ impl Viewport {
             hburn_render::build_band(&mut self.batch, band);
         }
 
+        // What a creation tool is about to make. Drawn as the actual outline,
+        // not a rectangle: judging an ellipse against a bounding box is guessing.
+        if let Some(path) = state.tool.preview(self.last_modifiers) {
+            let tolerance = hburn_geom::render_tolerance(self.camera.px_per_mm);
+            for poly in hburn_geom::flatten_bezpath(&path, tolerance) {
+                self.batch.polyline(&poly, hburn_render::SELECTION_COLOR);
+            }
+        }
+
         let Some(bounds) = state.selection.bounds(state.doc) else {
             return;
         };
@@ -291,6 +308,7 @@ impl Viewport {
             px_per_mm: self.camera.px_per_mm,
             snap: state.snap,
             snap_targets: &targets,
+            fonts: state.fonts,
         };
 
         let mut actions = Vec::new();
@@ -347,6 +365,7 @@ impl Viewport {
         }
 
         self.snap_targets = targets;
+        self.last_modifiers = modifiers;
         actions
     }
 

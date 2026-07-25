@@ -1384,6 +1384,7 @@ name = "hburn-doc"
 version = "0.1.0"
 dependencies = [
  "hburn-geom",
+ "hburn-text",
  "log",
  "serde",
  "serde_json",
@@ -1454,6 +1455,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "hburn-text"
+version = "0.1.0"
+dependencies = [
+ "fontdb",
+ "hburn-geom",
+ "log",
+ "rustybuzz",
+ "serde",
+ "ttf-parser",
+]
+
+[[package]]
 name = "hburn-toolpath"
 version = "0.1.0"
 dependencies = [
@@ -1481,6 +1494,7 @@ dependencies = [
  "hburn-post",
  "hburn-raster",
  "hburn-render",
+ "hburn-text",
  "hburn-toolpath",
  "log",
  "rfd",

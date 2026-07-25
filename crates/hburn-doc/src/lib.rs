@@ -28,8 +28,12 @@ pub use select::{SelectMode, Selection};
 
 pub use edit::{
     AddShapes, DeleteShapes, Edit, History, SetCutSettingsEdit, SetImageAdjustments, SetShapeLayer,
-    TransformShapes,
+    SetText, TransformShapes,
 };
+
+/// Re-exported so callers get the text types without depending on the crate
+/// directly — text is part of the document model from their point of view.
+pub use hburn_text::{FontLibrary, TextSpec};
 
 pub use document::{
     Document, DocumentMeta, Geometry, ImageAdjustments, ImageId, SCHEMA_VERSION, Shape, ShapeId,

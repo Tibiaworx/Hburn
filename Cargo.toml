@@ -20,6 +20,7 @@ hburn-toolpath = { path = "crates/hburn-toolpath" }
 hburn-post = { path = "crates/hburn-post" }
 hburn-device = { path = "crates/hburn-device" }
 hburn-render = { path = "crates/hburn-render" }
+hburn-text = { path = "crates/hburn-text" }
 hburn-ui = { path = "crates/hburn-ui" }
 
 # --- gui ---
@@ -52,7 +53,11 @@ image = "0.25"
 vtracer = "0.6"
 quick-xml = "0.41"
 cosmic-text = "0.19"
+# Pinned to what usvg 0.47 already pulls in, so text shaping does not link a
+# second copy of the font stack.
 ttf-parser = "0.25"
+fontdb = "0.23"
+rustybuzz = "0.20"
 
 # --- device ---
 serialport = "4.9"

@@ -17,11 +17,14 @@ pub mod image_cache;
 pub mod job;
 pub mod layers;
 pub mod project;
+pub mod shape_tool;
 pub mod snap;
+pub mod text_tool;
 pub mod tool;
 pub mod transform_panel;
 pub mod viewport;
 
+pub use shape_tool::{ShapeKind, ShapeTool};
 pub use tool::{Handle, Modifiers, SelectTool, Tool, ToolAction, ToolContext, ToolKey};
 
 /// Multisampling level for the window.

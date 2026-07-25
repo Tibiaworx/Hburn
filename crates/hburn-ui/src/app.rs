@@ -15,6 +15,14 @@ use hburn_import::SvgOptions;
 use hburn_render::SceneRenderer;
 use std::time::Duration;
 
+/// Which tool the canvas is driving.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolId {
+    Select,
+    Shape(crate::shape_tool::ShapeKind),
+    Text,
+}
+
 /// Panels that can be docked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -54,7 +62,21 @@ pub struct HburnApp {
     project: crate::project::Project,
     history: History,
     selection: Selection,
+    /// Which tool the canvas is driving.
+    ///
+    /// Both tools are kept alive rather than boxed and swapped, so switching to
+    /// Rectangle and back does not forget the polygon's side count or the
+    /// select tool's drag state.
+    active_tool: ToolId,
     tool: SelectTool,
+    shape_tool: crate::shape_tool::ShapeTool,
+    text_tool: crate::text_tool::TextTool,
+    /// System fonts, loaded once on the first frame.
+    ///
+    /// Measured at ~50ms for 316 families, which is lost against wgpu adapter
+    /// setup, so this is not worth deferring further — the `OnceLock` is here
+    /// to keep it to *once*, not to postpone it.
+    fonts: std::sync::OnceLock<hburn_text::FontLibrary>,
     snap: crate::snap::SnapSettings,
     transform: crate::transform_panel::TransformPanel,
     viewport: Viewport,
@@ -122,7 +144,11 @@ impl HburnApp {
             project: crate::project::Project::new(),
             history: History::new(),
             selection: Selection::new(),
+            active_tool: ToolId::Select,
             tool: SelectTool::new(),
+            shape_tool: crate::shape_tool::ShapeTool::new(crate::shape_tool::ShapeKind::Rectangle),
+            text_tool: crate::text_tool::TextTool::new(),
+            fonts: std::sync::OnceLock::new(),
             snap: crate::snap::SnapSettings::default(),
             transform: crate::transform_panel::TransformPanel::new(),
             viewport: Viewport::default(),
@@ -143,6 +169,11 @@ impl HburnApp {
             shown_title: String::new(),
             closing: false,
         }
+    }
+
+    /// System fonts, loaded on first use.
+    fn fonts(&self) -> &hburn_text::FontLibrary {
+        self.fonts.get_or_init(hburn_text::FontLibrary::system)
     }
 
     /// Drain the device thread into the console, readout and job progress.
@@ -249,6 +280,19 @@ impl HburnApp {
         match crate::project::open(path) {
             Ok(doc) => {
                 self.doc = doc;
+                // Text outlines are not saved — fonts differ between machines,
+                // so text arrives with no geometry and must be re-shaped here.
+                let fonts = self.fonts.get_or_init(hburn_text::FontLibrary::system);
+                let substituted = self.doc.rebuild_text(fonts);
+                if substituted > 0 {
+                    // Said out loud rather than silently substituted: the text
+                    // will be a different width, which moves things.
+                    self.console.push_notice_error(format!(
+                        "{substituted} text run{} used a font that is not installed here \
+                         and had to be substituted",
+                        if substituted == 1 { "" } else { "s" }
+                    ));
+                }
                 self.reset_derived_state();
                 self.project.mark_opened(path.to_path_buf());
                 log::info!("opened {}", path.display());
@@ -433,6 +477,13 @@ impl HburnApp {
                     self.history.push(&mut self.doc, edit);
                     changed = true;
                 }
+                ToolAction::SelectAdded(count) => {
+                    // Resolved here rather than in the tool: ids only exist
+                    // once the edit above has been applied, and the shapes just
+                    // added are the last in draw order.
+                    let ids: Vec<_> = self.doc.order.iter().rev().take(count).copied().collect();
+                    self.selection.set(ids);
+                }
                 ToolAction::BeginGesture => self.history.begin_gesture(),
                 ToolAction::EndGesture => self.history.end_gesture(),
                 ToolAction::Repaint => {}
@@ -520,6 +571,119 @@ impl HburnApp {
         if new {
             self.new_document();
         }
+    }
+
+    /// Tool selection, and whatever options the active tool has.
+    fn toolbar(&mut self, ui: &mut egui::Ui) {
+        use crate::shape_tool::ShapeKind;
+
+        egui::Panel::top("hburn-toolbar").show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for (id, label) in [
+                    (ToolId::Select, "Select"),
+                    (
+                        ToolId::Shape(ShapeKind::Rectangle),
+                        ShapeKind::Rectangle.label(),
+                    ),
+                    (
+                        ToolId::Shape(ShapeKind::Ellipse),
+                        ShapeKind::Ellipse.label(),
+                    ),
+                    (
+                        ToolId::Shape(ShapeKind::Polygon),
+                        ShapeKind::Polygon.label(),
+                    ),
+                    (ToolId::Text, "Text"),
+                ] {
+                    let hint = match id {
+                        ToolId::Select => "Select and transform. Esc returns here.",
+                        ToolId::Shape(kind) => kind.hint(),
+                        ToolId::Text => "Click the canvas to place text.",
+                    };
+                    if ui
+                        .selectable_label(self.active_tool == id, label)
+                        .on_hover_text(hint)
+                        .clicked()
+                    {
+                        self.active_tool = id;
+                        if let ToolId::Shape(kind) = id {
+                            self.shape_tool.kind = kind;
+                        }
+                    }
+                }
+
+                if self.active_tool == ToolId::Shape(ShapeKind::Polygon) {
+                    ui.separator();
+                    ui.label("Sides");
+                    ui.add(
+                        egui::DragValue::new(&mut self.shape_tool.sides)
+                            .range(hburn_geom::MIN_POLYGON_SIDES..=hburn_geom::MAX_POLYGON_SIDES),
+                    );
+                }
+
+                if self.active_tool == ToolId::Text {
+                    ui.separator();
+                    // Loading the font list is what makes the library
+                    // initialise, so it happens the first time Text is picked
+                    // rather than at startup.
+                    let families = self.fonts().families();
+                    if self.text_tool.spec.family.is_empty() {
+                        self.text_tool.spec.family =
+                            self.fonts().fallback_family().unwrap_or_default();
+                    }
+
+                    egui::ComboBox::from_id_salt("hburn-font")
+                        .width(160.0)
+                        .selected_text(self.text_tool.spec.family.clone())
+                        .show_ui(ui, |ui| {
+                            // Hundreds of families on a typical machine, so the
+                            // list scrolls rather than covering the window.
+                            egui::ScrollArea::vertical()
+                                .max_height(320.0)
+                                .show(ui, |ui| {
+                                    for family in &families {
+                                        if ui
+                                            .selectable_label(
+                                                &self.text_tool.spec.family == family,
+                                                family,
+                                            )
+                                            .clicked()
+                                        {
+                                            self.text_tool.spec.family = family.clone();
+                                        }
+                                    }
+                                });
+                        });
+
+                    ui.add(
+                        egui::DragValue::new(&mut self.text_tool.spec.size_mm)
+                            .range(0.5..=500.0)
+                            .speed(0.5)
+                            .max_decimals(2)
+                            .suffix(" mm"),
+                    )
+                    .on_hover_text("Type size on the material, not in points");
+
+                    ui.checkbox(&mut self.text_tool.spec.bold, "B");
+                    ui.checkbox(&mut self.text_tool.spec.italic, "I");
+                }
+
+                ui.separator();
+                match self.active_tool {
+                    ToolId::Shape(_) => {
+                        ui.label("Layer");
+                        ui.add(egui::DragValue::new(&mut self.shape_tool.layer).range(0..=31))
+                            .on_hover_text("Cut layer new shapes are created on");
+                    }
+                    ToolId::Text => {
+                        ui.label("Layer");
+                        ui.add(egui::DragValue::new(&mut self.text_tool.layer).range(0..=31))
+                            .on_hover_text("Cut layer new text is created on");
+                    }
+                    ToolId::Select => {}
+                }
+            });
+        });
     }
 
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
@@ -690,6 +854,7 @@ impl eframe::App for HburnApp {
         self.sync_title(ui.ctx());
         self.handle_close_request(ui.ctx());
         self.menu_bar(ui);
+        self.toolbar(ui);
         self.status_bar(ui);
 
         // Keep the canvas bed in step with the machine profile.
@@ -698,11 +863,22 @@ impl eframe::App for HburnApp {
 
         let style = egui_dock::Style::from_egui(ui.style().as_ref());
         let mut actions = Vec::new();
+        let fonts = self.fonts.get_or_init(hburn_text::FontLibrary::system);
         let mut viewer = Viewer {
             doc: &mut self.doc,
             project: &mut self.project,
             selection: &mut self.selection,
-            tool: &mut self.tool,
+            // Matched inline rather than through a helper: a method returning
+            // `&mut dyn Tool` would borrow all of `self` and collide with every
+            // other field this struct needs.
+            tool: match self.active_tool {
+                ToolId::Select => &mut self.tool as &mut dyn crate::tool::Tool,
+                ToolId::Shape(_) => &mut self.shape_tool,
+                ToolId::Text => &mut self.text_tool,
+            },
+            // Resolved before the borrow above so the library is initialised
+            // outside it; `fonts()` takes `&self` and would otherwise clash.
+            fonts,
             snap: &mut self.snap,
             transform: &mut self.transform,
             unit: &self.unit,
@@ -735,7 +911,8 @@ struct Viewer<'a> {
     doc: &'a mut Document,
     project: &'a mut crate::project::Project,
     selection: &'a mut Selection,
-    tool: &'a mut SelectTool,
+    tool: &'a mut dyn crate::tool::Tool,
+    fonts: &'a hburn_text::FontLibrary,
     snap: &'a mut crate::snap::SnapSettings,
     transform: &'a mut crate::transform_panel::TransformPanel,
     unit: &'a Unit,
@@ -792,11 +969,18 @@ impl egui_dock::TabViewer for Viewer<'_> {
                     show_travels: self.job.show_travels,
                     snap: self.snap,
                     origin_marker: self.job.origin_marker(),
+                    fonts: self.fonts,
                 };
                 self.actions.extend(self.viewport.ui(ui, &mut state));
             }
 
             Tab::Shape => {
+                self.actions.extend(self.transform.text_ui(
+                    ui,
+                    self.doc,
+                    self.selection,
+                    self.fonts,
+                ));
                 self.actions.extend(self.transform.ui(
                     ui,
                     self.doc,

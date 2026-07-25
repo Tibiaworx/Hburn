@@ -8,6 +8,7 @@ description = "Document model, layers, cut settings and undo/redo for Hburn"
 
 [dependencies]
 hburn-geom.workspace = true
+hburn-text.workspace = true
 slotmap.workspace = true
 serde.workspace = true
 serde_json.workspace = true

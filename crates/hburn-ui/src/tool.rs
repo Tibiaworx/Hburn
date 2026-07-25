@@ -49,6 +49,12 @@ pub enum ToolAction {
     EndGesture,
     /// Redraw is needed even though nothing changed in the document.
     Repaint,
+    /// Select the last `n` shapes in draw order.
+    ///
+    /// Creation tools cannot name what they made: ids are assigned when the
+    /// edit is applied, which happens after the tool has returned. The newly
+    /// added shapes are the last in draw order, so the app resolves it there.
+    SelectAdded(usize),
 }
 
 /// Everything a tool needs to interpret an event.
@@ -63,11 +69,17 @@ pub struct ToolContext<'a> {
     pub snap: &'a crate::snap::SnapSettings,
     /// Coordinates a drag may latch onto, rebuilt when the selection changes.
     pub snap_targets: &'a crate::snap::SnapTargets,
+    /// System fonts, for tools that create text.
+    ///
+    /// Here rather than passed through a side channel: shaping needs it at the
+    /// moment of the event, and `ToolContext` is already the answer to "what
+    /// does a tool need to interpret this?".
+    pub fonts: &'a hburn_text::FontLibrary,
 }
 
 impl ToolContext<'_> {
     /// Convert a screen-pixel distance to world millimetres.
-    fn world_distance(&self, pixels: f64) -> f64 {
+    pub(crate) fn world_distance(&self, pixels: f64) -> f64 {
         if self.px_per_mm > 0.0 {
             pixels / self.px_per_mm
         } else {
@@ -89,6 +101,15 @@ pub trait Tool {
 
     /// Rubber-band rectangle to draw, if one is in progress.
     fn band(&self) -> Option<Rect> {
+        None
+    }
+
+    /// Outline of the shape a creation tool would produce right now.
+    ///
+    /// Separate from [`Tool::band`] because a rectangle is not what an ellipse
+    /// tool is about to make, and showing one would misrepresent the result at
+    /// exactly the moment the user is judging it.
+    fn preview(&self, _modifiers: Modifiers) -> Option<hburn_geom::BezPath> {
         None
     }
 
@@ -225,7 +246,7 @@ pub const ROTATE_OFFSET_PX: f64 = 24.0;
 ///
 /// Without this every click jitters the selection by a pixel, because no hand
 /// presses and releases a mouse button at exactly the same coordinate.
-const DRAG_THRESHOLD_PX: f64 = 3.0;
+pub(crate) const DRAG_THRESHOLD_PX: f64 = 3.0;
 
 /// Smallest scale factor a drag may produce.
 ///
@@ -712,6 +733,7 @@ mod tests {
                     px_per_mm: 2.0,
                     snap: &self.snap,
                     snap_targets: &self.snap_targets,
+                    fonts: fonts(),
                 };
                 match phase {
                     Phase::Down => self.tool.on_pointer_down(&mut ctx),
@@ -732,6 +754,7 @@ mod tests {
                     px_per_mm: 2.0,
                     snap: &self.snap,
                     snap_targets: &self.snap_targets,
+                    fonts: fonts(),
                 };
                 self.tool.on_key(key, &mut ctx)
             };
@@ -744,7 +767,7 @@ mod tests {
                     ToolAction::Edit(edit) => self.history.push(&mut self.doc, edit),
                     ToolAction::BeginGesture => self.history.begin_gesture(),
                     ToolAction::EndGesture => self.history.end_gesture(),
-                    ToolAction::Repaint => {}
+                    ToolAction::SelectAdded(_) | ToolAction::Repaint => {}
                 }
             }
         }
@@ -790,6 +813,13 @@ mod tests {
         Down,
         Move,
         Up,
+    }
+
+    /// No fonts: the select tool never shapes text, and scanning several
+    /// hundred installed faces to then not use them is pure cost.
+    fn fonts() -> &'static hburn_text::FontLibrary {
+        static FONTS: std::sync::OnceLock<hburn_text::FontLibrary> = std::sync::OnceLock::new();
+        FONTS.get_or_init(hburn_text::FontLibrary::empty)
     }
 
     const PLAIN: Modifiers = Modifiers {

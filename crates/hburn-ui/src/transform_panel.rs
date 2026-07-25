@@ -124,6 +124,133 @@ impl TransformPanel {
         actions
     }
 
+    /// Edit the selected text run, if exactly one is selected.
+    ///
+    /// One only: editing several at once would need a shared spec, and two runs
+    /// rarely want the same string.
+    pub fn text_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        doc: &Document,
+        selection: &Selection,
+        fonts: &hburn_text::FontLibrary,
+    ) -> Vec<ToolAction> {
+        let mut actions = Vec::new();
+        if selection.len() != 1 {
+            return actions;
+        }
+        let Some(id) = selection.ids().first().copied() else {
+            return actions;
+        };
+        let Some(spec) = doc.get(id).and_then(hburn_doc::Shape::text_spec) else {
+            return actions;
+        };
+
+        ui.separator();
+        ui.weak("Text");
+
+        let mut edited = spec.clone();
+        let mut changed = false;
+
+        // Multi-line: text on a laser is routinely two or three lines, and a
+        // single-line box would make Enter mean "finish" instead of "newline".
+        changed |= ui
+            .add(
+                egui::TextEdit::multiline(&mut edited.text)
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY),
+            )
+            .changed();
+
+        egui::Grid::new("hburn-text-edit")
+            .num_columns(2)
+            .spacing([8.0, 4.0])
+            .show(ui, |ui| {
+                ui.label("Font");
+                let families = fonts.families();
+                egui::ComboBox::from_id_salt("hburn-text-family")
+                    .width(150.0)
+                    .selected_text(edited.family.clone())
+                    .show_ui(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(320.0)
+                            .show(ui, |ui| {
+                                for family in &families {
+                                    if ui
+                                        .selectable_label(&edited.family == family, family)
+                                        .clicked()
+                                    {
+                                        edited.family = family.clone();
+                                        changed = true;
+                                    }
+                                }
+                            });
+                    });
+                ui.end_row();
+
+                ui.label("Size");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut edited.size_mm)
+                            .range(0.5..=500.0)
+                            .speed(0.5)
+                            .max_decimals(2)
+                            .suffix(" mm"),
+                    )
+                    .changed();
+                ui.end_row();
+
+                ui.label("Letter spacing");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut edited.letter_spacing)
+                            .range(-10.0..=50.0)
+                            .speed(0.1)
+                            .max_decimals(2)
+                            .suffix(" mm"),
+                    )
+                    .changed();
+                ui.end_row();
+
+                ui.label("Line spacing");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut edited.line_spacing)
+                            .range(0.5..=5.0)
+                            .speed(0.05)
+                            .max_decimals(2)
+                            .suffix("×"),
+                    )
+                    .changed();
+                ui.end_row();
+
+                ui.label("Style");
+                ui.horizontal(|ui| {
+                    changed |= ui.checkbox(&mut edited.bold, "Bold").changed();
+                    changed |= ui.checkbox(&mut edited.italic, "Italic").changed();
+                });
+                ui.end_row();
+            });
+
+        if changed {
+            // Re-shaped where it already sits: the outline is baseline-relative,
+            // so placing it back by the old box keeps the text from jumping as
+            // its width changes under the cursor.
+            let anchor = doc
+                .get(id)
+                .and_then(hburn_doc::Shape::bounds)
+                .map_or(hburn_geom::Point::ZERO, |b| {
+                    hburn_geom::Point::new(b.x0, b.y0)
+                });
+            let outline = fonts.outline_at(&edited, anchor);
+            actions.push(ToolAction::Edit(Box::new(hburn_doc::SetText::new(
+                id, edited, outline,
+            ))));
+        }
+
+        actions
+    }
+
     fn snap_controls(&mut self, ui: &mut egui::Ui, snap: &mut SnapSettings) {
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut snap.enabled, "Snap")
@@ -375,7 +502,7 @@ mod tests {
                 ToolAction::Edit(edit) => history.push(doc, edit),
                 ToolAction::BeginGesture => history.begin_gesture(),
                 ToolAction::EndGesture => history.end_gesture(),
-                ToolAction::Repaint => {}
+                ToolAction::SelectAdded(_) | ToolAction::Repaint => {}
             }
         }
     }
