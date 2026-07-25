@@ -163,10 +163,11 @@ impl Viewport {
             return;
         };
         let offset = crate::tool::ROTATE_OFFSET_PX / self.camera.px_per_mm;
-        let handles: Vec<Point> = crate::tool::Handle::ALL
+        let mut handles: Vec<Point> = crate::tool::Handle::SCALE
             .into_iter()
             .map(|h| h.position(bounds, offset))
             .collect();
+        handles.push(crate::tool::Handle::Rotate.position(bounds, offset));
 
         hburn_render::build_selection(
             &mut self.batch,
@@ -174,6 +175,11 @@ impl Viewport {
             self.camera.px_per_mm,
             crate::tool::ROTATE_OFFSET_PX,
             &handles,
+        );
+        hburn_render::build_move_marker(
+            &mut self.batch,
+            crate::tool::Handle::Move.position(bounds, offset),
+            self.camera.px_per_mm,
         );
     }
 

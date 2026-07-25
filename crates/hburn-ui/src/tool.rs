@@ -104,7 +104,7 @@ pub enum ToolKey {
     Nudge(i8, i8),
 }
 
-/// The eight scale handles, plus rotate.
+/// The eight scale handles, plus rotate and move.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Handle {
     NorthWest,
@@ -116,11 +116,33 @@ pub enum Handle {
     SouthWest,
     West,
     Rotate,
+    /// Grab point at the selection's centre.
+    ///
+    /// Moving is done from here rather than by dragging the artwork itself. A
+    /// cut path is a one-pixel line, and starting a drag on one is a coin
+    /// flip — the pointer has already moved off it by the time a drag is
+    /// recognised. A marker in the middle is a target you cannot miss, and it
+    /// makes the rule uniform: handles transform, everywhere else selects.
+    Move,
 }
 
 impl Handle {
-    /// Every handle, in the order the overlay draws them.
-    pub const ALL: [Self; 9] = [
+    /// The eight scale handles.
+    pub const SCALE: [Self; 8] = [
+        Self::NorthWest,
+        Self::North,
+        Self::NorthEast,
+        Self::East,
+        Self::SouthEast,
+        Self::South,
+        Self::SouthWest,
+        Self::West,
+    ];
+
+    /// Every handle. Move is tested first so it wins over anything drawn
+    /// under it when a selection is small enough for them to overlap.
+    pub const ALL: [Self; 10] = [
+        Self::Move,
         Self::NorthWest,
         Self::North,
         Self::NorthEast,
@@ -149,6 +171,7 @@ impl Handle {
             Self::SouthWest => Point::new(bounds.x0, bounds.y0),
             Self::West => Point::new(bounds.x0, cy),
             Self::Rotate => Point::new(cx, bounds.y1 + rotate_offset),
+            Self::Move => Point::new(cx, cy),
         }
     }
 
@@ -165,7 +188,7 @@ impl Handle {
             Self::South => Point::new(cx, bounds.y1),
             Self::SouthWest => Point::new(bounds.x1, bounds.y1),
             Self::West => Point::new(bounds.x1, cy),
-            Self::Rotate => Point::new(cx, cy),
+            Self::Rotate | Self::Move => Point::new(cx, cy),
         }
     }
 
@@ -175,7 +198,7 @@ impl Handle {
         match self {
             Self::North | Self::South => (false, true),
             Self::East | Self::West => (true, false),
-            Self::Rotate => (false, false),
+            Self::Rotate | Self::Move => (false, false),
             _ => (true, true),
         }
     }
@@ -434,34 +457,34 @@ impl Tool for SelectTool {
         if let Some(handle) = Self::handle_at(bounds, ctx.world, ctx.px_per_mm)
             && let Some(start) = bounds
         {
-            self.state = if handle == Handle::Rotate {
-                let center = start.center();
-                DragState::Rotating {
-                    center,
-                    start_angle: (ctx.world.y - center.y).atan2(ctx.world.x - center.x),
+            self.state = match handle {
+                Handle::Move => DragState::Moving {
+                    origin: ctx.world,
                     applied: Affine::IDENTITY,
+                },
+                Handle::Rotate => {
+                    let center = start.center();
+                    DragState::Rotating {
+                        center,
+                        start_angle: (ctx.world.y - center.y).atan2(ctx.world.x - center.x),
+                        applied: Affine::IDENTITY,
+                    }
                 }
-            } else {
-                DragState::Scaling {
+                _ => DragState::Scaling {
                     handle,
                     start_bounds: start,
                     applied: Affine::IDENTITY,
-                }
+                },
             };
             return vec![ToolAction::BeginGesture];
         }
 
+        // Not a handle, so this is a selection gesture: a click picks whatever
+        // is under it, a drag rubber-bands. Transforms only ever start from a
+        // handle, which keeps the rule simple and means no interaction depends
+        // on landing precisely on a one-pixel line.
         let tolerance = ctx.world_distance(PICK_TOLERANCE_PX);
         let hit = ctx.doc.hit_test(ctx.world, tolerance);
-
-        // Pressing an already-selected shape starts a move of the whole
-        // selection; pressing an unselected one selects it first. Re-selecting
-        // on press would otherwise make it impossible to drag a multi-selection.
-        if let Some(id) = hit
-            && !ctx.selection.contains(id)
-        {
-            ctx.selection.apply(Some(id), ctx.modifiers.select_mode());
-        }
 
         self.state = DragState::Pending {
             origin: ctx.world,
@@ -477,21 +500,14 @@ impl Tool for SelectTool {
         // drag in this same event. Returning early here would swallow the very
         // frame that started the gesture, so a drag made of a single move event
         // would do nothing at all.
-        if let DragState::Pending { origin, hit } = self.state {
+        if let DragState::Pending { origin, .. } = self.state {
             let threshold = ctx.world_distance(DRAG_THRESHOLD_PX);
             if (ctx.world - origin).hypot() < threshold {
                 return actions;
             }
-            self.state = if hit.is_some() && !ctx.selection.is_empty() {
-                DragState::Moving {
-                    origin,
-                    applied: Affine::IDENTITY,
-                }
-            } else {
-                DragState::Band {
-                    origin,
-                    current: ctx.world,
-                }
+            self.state = DragState::Band {
+                origin,
+                current: ctx.world,
             };
             actions.push(ToolAction::BeginGesture);
         }
@@ -507,13 +523,7 @@ impl Tool for SelectTool {
 
             // A press that never became a drag is a click.
             DragState::Pending { hit, .. } => {
-                // An already-selected shape only resolves on release, so that
-                // pressing it could have started a drag instead.
-                if hit.is_none() || ctx.modifiers.select_mode() != SelectMode::Replace {
-                    ctx.selection.apply(hit, ctx.modifiers.select_mode());
-                } else if let Some(id) = hit {
-                    ctx.selection.apply(Some(id), SelectMode::Replace);
-                }
+                ctx.selection.apply(hit, ctx.modifiers.select_mode());
                 vec![ToolAction::Repaint]
             }
 
@@ -671,6 +681,12 @@ mod tests {
             }
         }
 
+        /// World position of the move marker for the current selection.
+        fn move_marker(&self) -> Point {
+            let bounds = self.selection.bounds(&self.doc).expect("selection bounds");
+            Handle::Move.position(bounds, 0.0)
+        }
+
         fn bounds_of(&self, id: ShapeId) -> Rect {
             self.doc.get(id).expect("shape").bounds().expect("bounds")
         }
@@ -737,12 +753,18 @@ mod tests {
         let (doc, a, _) = doc_with_two();
         let mut h = Harness::new(doc);
 
-        h.run(Point::new(0.0, 10.0), PLAIN, Phase::Down);
+        h.selection.set(vec![a]);
+        let grab = h.move_marker();
+        h.run(grab, PLAIN, Phase::Down);
         // Several move events, as a real drag produces.
         for step in 1..=10 {
-            h.run(Point::new(f64::from(step) * 3.0, 10.0), PLAIN, Phase::Move);
+            h.run(
+                Point::new(grab.x + f64::from(step) * 3.0, grab.y),
+                PLAIN,
+                Phase::Move,
+            );
         }
-        h.run(Point::new(30.0, 10.0), PLAIN, Phase::Up);
+        h.run(Point::new(grab.x + 30.0, grab.y), PLAIN, Phase::Up);
 
         let after = h.bounds_of(a);
         assert!((after.x0 - 30.0).abs() < 1e-6, "moved to {:?}", after);
@@ -758,9 +780,11 @@ mod tests {
         let (doc, a, _) = doc_with_two();
         let mut h = Harness::new(doc);
 
-        h.run(Point::new(0.0, 10.0), PLAIN, Phase::Down);
-        h.run(Point::new(30.0, 18.0), SHIFT, Phase::Move);
-        h.run(Point::new(30.0, 18.0), SHIFT, Phase::Up);
+        h.selection.set(vec![a]);
+        let grab = h.move_marker();
+        h.run(grab, PLAIN, Phase::Down);
+        h.run(Point::new(grab.x + 30.0, grab.y + 8.0), SHIFT, Phase::Move);
+        h.run(Point::new(grab.x + 30.0, grab.y + 8.0), SHIFT, Phase::Up);
 
         let after = h.bounds_of(a);
         assert!((after.x0 - 30.0).abs() < 1e-6, "{after:?}");
@@ -884,7 +908,8 @@ mod tests {
         let mut h = Harness::new(doc);
         let before = h.bounds_of(a);
 
-        h.run(Point::new(0.0, 10.0), PLAIN, Phase::Down);
+        h.selection.set(vec![a]);
+        h.run(h.move_marker(), PLAIN, Phase::Down);
         h.run(Point::new(80.0, 60.0), PLAIN, Phase::Move);
         h.key(ToolKey::Escape, PLAIN);
 
@@ -924,24 +949,69 @@ mod tests {
     }
 
     #[test]
-    fn one_gesture_both_selects_and_moves() {
-        // Press on an unselected shape and drag: it should select on the press
-        // and move in the same motion. Needing a separate click first would
-        // make every move a two-step operation.
+    fn the_move_marker_sits_at_the_selection_centre() {
         let (doc, a, _) = doc_with_two();
         let mut h = Harness::new(doc);
-        assert!(h.selection.is_empty());
+        h.selection.set(vec![a]);
 
-        h.run(Point::new(10.0, 20.0), PLAIN, Phase::Down);
-        assert_eq!(h.selection.ids(), &[a], "press should select");
-
-        h.run(Point::new(35.0, 20.0), PLAIN, Phase::Move);
-        h.run(Point::new(35.0, 20.0), PLAIN, Phase::Up);
-
+        let marker = h.move_marker();
+        let bounds = h.bounds_of(a);
         assert!(
-            (h.bounds_of(a).x0 - 25.0).abs() < 1e-6,
-            "same gesture should have moved it: {:?}",
-            h.bounds_of(a)
+            (marker.x - bounds.center().x).abs() < 1e-9
+                && (marker.y - bounds.center().y).abs() < 1e-9,
+            "marker at {marker:?} for bounds {bounds:?}"
+        );
+    }
+
+    #[test]
+    fn dragging_artwork_bands_rather_than_moving_it() {
+        // Transforms only ever start from a handle. Dragging from the artwork
+        // itself was unreliable — a cut path is a one-pixel line and the
+        // pointer has already left it by the time a drag is recognised — so it
+        // now does the one thing that cannot be ambiguous: select.
+        let (doc, a, _) = doc_with_two();
+        let mut h = Harness::new(doc);
+        h.selection.set(vec![a]);
+        let before = h.bounds_of(a);
+
+        // Start on a's top edge, clear of the corner and midpoint handles.
+        h.run(Point::new(5.0, 20.0), PLAIN, Phase::Down);
+        h.run(Point::new(200.0, 200.0), PLAIN, Phase::Move);
+        assert!(h.tool.band().is_some(), "should have started a band");
+        h.run(Point::new(200.0, 200.0), PLAIN, Phase::Up);
+
+        assert_eq!(h.bounds_of(a), before, "artwork drag must not move it");
+    }
+
+    #[test]
+    fn clicking_still_selects_without_moving() {
+        // The marker only exists once something is selected, so a plain click
+        // has to remain the way to select in the first place.
+        let (doc, a, _) = doc_with_two();
+        let mut h = Harness::new(doc);
+        let before = h.bounds_of(a);
+
+        h.run(Point::new(0.0, 10.0), PLAIN, Phase::Down);
+        h.run(Point::new(0.0, 10.0), PLAIN, Phase::Up);
+
+        assert_eq!(h.selection.ids(), &[a]);
+        assert_eq!(h.bounds_of(a), before);
+        assert!(!h.history.can_undo(), "selecting is not an edit");
+    }
+
+    #[test]
+    fn the_marker_wins_over_a_scale_handle_on_a_tiny_selection() {
+        // Shrink far enough and the centre coincides with the corners. Move is
+        // tested first precisely so the common action stays reachable.
+        let mut doc = Document::new();
+        let tiny = doc.add(Shape::path(Rect::new(0.0, 0.0, 0.5, 0.5).to_path(0.01)));
+        let mut h = Harness::new(doc);
+        h.selection.set(vec![tiny]);
+
+        let bounds = h.bounds_of(tiny);
+        assert_eq!(
+            SelectTool::handle_at(Some(bounds), bounds.center(), 2.0),
+            Some(Handle::Move)
         );
     }
 
@@ -953,13 +1023,12 @@ mod tests {
         let mut h = Harness::new(doc);
         h.selection.set(vec![a, b]);
 
-        // Press on a's top edge, well clear of any handle on the combined
-        // selection bounds — a handle would scale rather than move.
-        h.run(Point::new(10.0, 20.0), PLAIN, Phase::Down);
+        let grab = h.move_marker();
+        h.run(grab, PLAIN, Phase::Down);
         assert_eq!(h.selection.len(), 2, "press collapsed the selection");
 
-        h.run(Point::new(35.0, 20.0), PLAIN, Phase::Move);
-        h.run(Point::new(35.0, 20.0), PLAIN, Phase::Up);
+        h.run(Point::new(grab.x + 25.0, grab.y), PLAIN, Phase::Move);
+        h.run(Point::new(grab.x + 25.0, grab.y), PLAIN, Phase::Up);
 
         assert!(
             (h.bounds_of(a).x0 - 25.0).abs() < 1e-6,
@@ -1022,8 +1091,13 @@ mod tests {
         );
         assert_eq!(
             SelectTool::handle_at(Some(bounds), Point::new(10.0, 10.0), 2.0),
+            Some(Handle::Move),
+            "the centre is the move marker"
+        );
+        assert_eq!(
+            SelectTool::handle_at(Some(bounds), Point::new(5.0, 5.0), 2.0),
             None,
-            "the centre is not a handle"
+            "open space inside the box is not a handle"
         );
         assert_eq!(SelectTool::handle_at(None, Point::new(0.0, 0.0), 2.0), None);
     }

@@ -140,6 +140,30 @@ pub fn build_band(batch: &mut LineBatch, rect: Rect) {
     batch.rect(rect, BAND_COLOR);
 }
 
+/// Half-width of the move marker, in screen pixels.
+///
+/// Larger than a scale handle: it is the control reached for most often, and
+/// the whole point of it is being an easy target.
+const MOVE_MARKER_HALF_PX: f64 = 9.0;
+
+/// Draw the move marker at the selection's centre.
+///
+/// A crosshair inside a box, so it reads as "drag from here" and cannot be
+/// mistaken for one of the square scale handles.
+pub fn build_move_marker(batch: &mut LineBatch, at: Point, px_per_mm: f64) {
+    if px_per_mm <= 0.0 {
+        return;
+    }
+    let half = MOVE_MARKER_HALF_PX / px_per_mm;
+    batch.rect(
+        Rect::new(at.x - half, at.y - half, at.x + half, at.y + half),
+        SELECTION_COLOR,
+    );
+    // Arms stop short of the box so the shape reads as a crosshair rather than
+    // as a divided square.
+    batch.cross(at, half * 0.6, SELECTION_COLOR);
+}
+
 /// Append a crosshair marking the simulated head position.
 pub fn build_head_marker(batch: &mut LineBatch, at: Point, px_per_mm: f64) {
     // Sized in screen pixels so it stays visible at any zoom.
