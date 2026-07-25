@@ -135,7 +135,7 @@ impl JobPanel {
             // or grinds the gantry into a hard stop. Worth interrupting for.
             ui.colored_label(
                 egui::Color32::from_rgb(240, 180, 90),
-                "⚠ Artwork extends beyond the bed.",
+                "Artwork extends beyond the bed.",
             );
         }
 
@@ -204,7 +204,7 @@ impl JobPanel {
         ui.horizontal_wrapped(|ui| {
             let start = ui.add_enabled(
                 ready,
-                egui::Button::new(egui::RichText::new("▶ Run").strong()),
+                egui::Button::new(egui::RichText::new("⏵ Run").strong()),
             );
             let start = if connected && !machine.can_start_job() && !running {
                 start.on_hover_text(format!("Machine is {machine:?}, not idle"))

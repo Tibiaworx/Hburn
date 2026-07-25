@@ -199,15 +199,15 @@ impl TransformPanel {
         ui.weak("Align");
         ui.add_enabled_ui(multiple, |ui| {
             ui.horizontal_wrapped(|ui| {
-                for (label, hint, align) in [
-                    ("⇤", "Left edges", Align::Left),
-                    ("⇔", "Horizontal centres", Align::CenterX),
-                    ("⇥", "Right edges", Align::Right),
-                    ("⇧", "Top edges", Align::Top),
-                    ("⇕", "Vertical centres", Align::CenterY),
-                    ("⇩", "Bottom edges", Align::Bottom),
+                for (hint, align) in [
+                    ("Left edges", Align::Left),
+                    ("Horizontal centres", Align::CenterX),
+                    ("Right edges", Align::Right),
+                    ("Top edges", Align::Top),
+                    ("Vertical centres", Align::CenterY),
+                    ("Bottom edges", Align::Bottom),
                 ] {
-                    if ui.button(label).on_hover_text(hint).clicked() {
+                    if align_button(ui, align, hint).clicked() {
                         actions.extend(Self::align(doc, selection, bounds, align));
                     }
                 }
@@ -256,6 +256,105 @@ enum Align {
     Top,
     CenterY,
     Bottom,
+}
+
+impl Align {
+    /// Whether this alignment moves shapes horizontally.
+    ///
+    /// Decides which way the icon is drawn: the reference line runs across the
+    /// axis of travel, and the bars lie along it.
+    const fn is_horizontal(self) -> bool {
+        matches!(self, Self::Left | Self::CenterX | Self::Right)
+    }
+
+    /// Where the reference line sits, as a fraction across the icon.
+    const fn fraction(self) -> f32 {
+        match self {
+            // Screen Y is inverted relative to the world, so "top" is 0.0 here
+            // even though it is the larger world coordinate.
+            Self::Left | Self::Top => 0.0,
+            Self::CenterX | Self::CenterY => 0.5,
+            Self::Right | Self::Bottom => 1.0,
+        }
+    }
+}
+
+/// Size of an align button, in points.
+const ALIGN_BUTTON_PX: f32 = 22.0;
+
+/// An align button drawn rather than typeset.
+///
+/// The obvious labels — ⇤ ⇔ ⇥ and friends — are not in egui's bundled fonts and
+/// render as tofu boxes. These icons are pure geometry anyway, so drawing them
+/// is both more reliable and clearer than any glyph would have been: a
+/// reference line with two bars of different lengths snapped against it shows
+/// exactly what the button will do.
+fn align_button(ui: &mut egui::Ui, align: Align, hint: &str) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ALIGN_BUTTON_PX, ALIGN_BUTTON_PX),
+        egui::Sense::click(),
+    );
+
+    if ui.is_rect_visible(rect) {
+        let visuals = *ui.style().interact(&response);
+        let painter = ui.painter();
+        painter.rect_filled(rect, visuals.corner_radius, visuals.weak_bg_fill);
+        painter.rect_stroke(
+            rect,
+            visuals.corner_radius,
+            visuals.bg_stroke,
+            egui::StrokeKind::Inside,
+        );
+
+        let inner = rect.shrink(5.0);
+        let bar = visuals.fg_stroke.color.gamma_multiply(0.75);
+        // Two different lengths, or the icon would look like one bar and say
+        // nothing about which edge is being aligned.
+        let lengths = [1.0_f32, 0.55];
+        let thickness = 3.0;
+        let gap = 2.0;
+
+        if align.is_horizontal() {
+            let x = inner.left() + inner.width() * align.fraction();
+            for (i, factor) in lengths.into_iter().enumerate() {
+                #[allow(clippy::cast_precision_loss)]
+                let y = inner.center().y - thickness - gap / 2.0 + (i as f32) * (thickness + gap);
+                let len = inner.width() * factor;
+                // Grow away from the reference line, whichever side it is on.
+                let left = x - len * align.fraction();
+                painter.rect_filled(
+                    egui::Rect::from_min_size(egui::pos2(left, y), egui::vec2(len, thickness)),
+                    1.0,
+                    bar,
+                );
+            }
+            painter.vline(
+                x,
+                inner.top() - 1.0..=inner.bottom() + 1.0,
+                visuals.fg_stroke,
+            );
+        } else {
+            let y = inner.top() + inner.height() * align.fraction();
+            for (i, factor) in lengths.into_iter().enumerate() {
+                #[allow(clippy::cast_precision_loss)]
+                let x = inner.center().x - thickness - gap / 2.0 + (i as f32) * (thickness + gap);
+                let len = inner.height() * factor;
+                let top = y - len * align.fraction();
+                painter.rect_filled(
+                    egui::Rect::from_min_size(egui::pos2(x, top), egui::vec2(thickness, len)),
+                    1.0,
+                    bar,
+                );
+            }
+            painter.hline(
+                inner.left() - 1.0..=inner.right() + 1.0,
+                y,
+                visuals.fg_stroke,
+            );
+        }
+    }
+
+    response.on_hover_text(hint)
 }
 
 #[cfg(test)]

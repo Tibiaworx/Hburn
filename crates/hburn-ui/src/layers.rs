@@ -33,7 +33,7 @@ impl LayersPanel {
         };
 
         if used.is_empty() {
-            ui.weak("No geometry. Use File ▸ Import SVG to load artwork.");
+            ui.weak("No geometry. Use File > Import SVG to load artwork.");
             return false;
         }
 
@@ -95,7 +95,7 @@ impl LayersPanel {
             ));
 
             let expanded = self.selected == Some(index);
-            if ui.button(if expanded { "▾" } else { "▸" }).clicked() {
+            if ui.button(if expanded { "⏷" } else { "⏵" }).clicked() {
                 self.selected = if expanded { None } else { Some(index) };
             }
         });

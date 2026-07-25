@@ -308,7 +308,7 @@ impl Console {
                     if ui.button("X−").clicked() {
                         self.jog(device, -self.jog_step, 0.0);
                     }
-                    if ui.button("⌂").on_hover_text("Home ($H)").clicked() {
+                    if ui.button("⌖").on_hover_text("Home ($H)").clicked() {
                         device.send(DeviceCommand::Send("$H".into()));
                     }
                     if ui.button("X+").clicked() {

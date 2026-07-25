@@ -192,7 +192,7 @@ impl HburnApp {
                         || "artwork extends beyond the bed".to_string(),
                         |(dx, dy)| {
                             format!(
-                                "artwork extends beyond the bed — Edit ▸ Move to bed origin \
+                                "artwork extends beyond the bed — Edit > Move to bed origin \
                                  would shift it by {dx:.1}, {dy:.1} mm"
                             )
                         },
@@ -458,6 +458,7 @@ impl eframe::App for HburnApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        crate::glyphs::check_once(ui.ctx());
         self.menu_bar(ui);
         self.status_bar(ui);
 
