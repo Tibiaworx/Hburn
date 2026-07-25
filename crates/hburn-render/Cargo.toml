@@ -9,6 +9,7 @@ description = "wgpu scene renderer for the Hburn canvas"
 [dependencies]
 hburn-geom.workspace = true
 hburn-doc.workspace = true
+hburn-toolpath.workspace = true
 wgpu.workspace = true
 bytemuck.workspace = true
 lyon.workspace = true

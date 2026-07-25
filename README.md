@@ -7,10 +7,13 @@ GRBL-family firmware: classic GRBL 1.1, grblHAL, and FluidNC. One application fo
 whole job — design the artwork, assign per-layer cut settings, generate optimized
 toolpaths, and stream them to the machine with live feedback.
 
-> **Status: mid vertical slice to first cut.** The headless pipeline is complete — an SVG
-> imports, gets cut settings, and comes out as runnable GRBL G-code, all verified in tests
-> with no GUI and no hardware. Still to wire up: job streaming and the UI front end, so the
-> app cannot yet send a job to a machine.
+> **Status: the vertical slice is complete.** Import an SVG, assign cut settings per layer,
+> generate and preview the toolpath, then stream it to a GRBL controller with live progress
+> and a working stop. Line mode only — fills, raster engraving and the design tools are
+> still ahead.
+>
+> No laser required to try it: **Simulator** in the console attaches a built-in GRBL 1.1
+> emulator that runs the whole workflow.
 
 ## Building
 
@@ -20,8 +23,23 @@ Requires Rust 1.93+.
 cargo run -p hburn-app
 ```
 
-No hardware needed to try it: click **Simulator** in the console panel to attach an
-in-process GRBL 1.1 emulator.
+Or open a file directly:
+
+```bash
+cargo run -p hburn-app -- drawing.svg
+```
+
+**A first run, with no hardware:**
+
+1. **File ▸ Import SVG** — distinct stroke colours become distinct layers.
+2. **Cuts & Layers** — tick *Output* on the layers you want cut, and set speed and power.
+   Nothing outputs until you opt it in, so an imported file can't reach the laser by accident.
+3. **Job ▸ Generate** — builds the toolpath and posts it to G-code. The canvas switches to
+   preview: cuts in layer colour, travel moves in red. Drag *Scrub* to step through it.
+4. **Console ▸ Simulator** — attaches the built-in GRBL 1.1 emulator.
+5. **Job ▸ Run** — streams the program with live progress.
+
+**Save G-code…** writes the program out if you'd rather send it with something else.
 
 ```bash
 cargo test --workspace
@@ -36,24 +54,26 @@ hardware.
 | Crate | Responsibility | Status |
 |---|---|---|
 | `hburn-geom` | 2D primitives, flattening, polylines, containment analysis | ✅ |
-| `hburn-doc` | Document model, layers, cut settings | ✅ (undo/redo pending) |
-| `hburn-import` | SVG import with colour→layer mapping | ✅ (DXF, raster pending) |
-| `hburn-raster` | Image adjustment, dithering, scanline generation | pending |
-| `hburn-toolpath` | Cut settings + geometry → device-neutral toolpath IR | ✅ (Line mode) |
-| `hburn-post` | Toolpath IR → G-code, per dialect | ✅ (GRBL) |
-| `hburn-device` | Transports, firmware dialects, streaming state machine | ✅ (streamer pending) |
-| `hburn-render` | wgpu scene renderer for the canvas | ✅ (preview pending) |
-| `hburn-ui` | egui panels, tools, viewport interaction | ✅ (job control pending) |
+| `hburn-doc` | Document model, layers, cut settings | ✅ · undo/redo ahead |
+| `hburn-import` | SVG import with colour→layer mapping | ✅ · DXF, raster ahead |
+| `hburn-raster` | Image adjustment, dithering, scanline generation | ahead |
+| `hburn-toolpath` | Cut settings + geometry → device-neutral toolpath IR | ✅ · Line mode |
+| `hburn-post` | Toolpath IR → G-code, per dialect | ✅ · GRBL |
+| `hburn-device` | Transports, dialects, character-counting streamer | ✅ · grblHAL/FluidNC ahead |
+| `hburn-render` | wgpu canvas and toolpath preview | ✅ |
+| `hburn-ui` | egui panels, viewport, job control | ✅ · editing tools ahead |
 | `hburn-app` | Binary entry point | ✅ |
 
-The headless path — import → document → toolpath → G-code — is complete and covered by an
-end-to-end test that runs in CI with no window and no laser attached:
+The whole path from import to G-code is headless and covered by an end-to-end test that
+runs with no window and no laser attached:
 
 ```bash
 cargo test -p hburn-post --test end_to_end -- --nocapture
 ```
 
-That prints the actual bytes a 20mm calibration square would send to a machine.
+That prints the actual bytes a 20mm calibration square would send to a machine. The
+streaming layer is likewise tested against the built-in emulator, including rejected lines
+and alarms mid-job.
 
 ```
 import ──▶ Document ──▶ Resolve ──▶ Toolpath IR ──▶ Post ──▶ G-code ──▶ Device

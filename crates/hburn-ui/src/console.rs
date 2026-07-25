@@ -73,6 +73,15 @@ impl Console {
         self.connected
     }
 
+    /// Surface an application-level error in the console log.
+    ///
+    /// Import and file errors have nowhere else to go, and a message box would
+    /// interrupt; the console is already where the user looks when something
+    /// did not work.
+    pub fn push_notice_error(&mut self, text: impl Into<String>) {
+        self.push(LineKind::Error, text);
+    }
+
     fn push(&mut self, kind: LineKind, text: impl Into<String>) {
         self.lines.push(ConsoleLine {
             kind,
@@ -86,9 +95,11 @@ impl Console {
         self.scroll_to_bottom = true;
     }
 
-    /// Fold a device event into the console. Returns the status report, if any,
-    /// so the app can update its own copy.
-    pub fn handle_event(&mut self, event: DeviceEvent) -> Option<Box<MachineStatus>> {
+    /// Fold a device event into the console's scrollback.
+    ///
+    /// Takes the event by reference: the app dispatches each event to several
+    /// observers, and the console is only one of them.
+    pub fn handle_event(&mut self, event: &DeviceEvent) {
         match event {
             DeviceEvent::Connected(desc) => {
                 self.connected = true;
@@ -99,6 +110,31 @@ impl Console {
                 self.push(LineKind::Notice, "disconnected");
             }
             DeviceEvent::Sent(line) => self.push(LineKind::Sent, format!("> {line}")),
+
+            // Job outcomes belong in the log; per-line progress does not, or it
+            // would bury everything else during a long job.
+            DeviceEvent::JobProgress(progress) => match progress.state {
+                hburn_device::JobState::Completed => {
+                    self.push(LineKind::Notice, "job complete");
+                }
+                hburn_device::JobState::Failed => {
+                    let detail = progress.failure.as_ref().map_or_else(
+                        || "job failed".to_string(),
+                        |f| {
+                            format!(
+                                "job failed at line {}: {} — {}",
+                                f.line_number, f.line, f.message
+                            )
+                        },
+                    );
+                    self.push(LineKind::Error, detail);
+                }
+                hburn_device::JobState::Aborted => {
+                    self.push(LineKind::Notice, "job aborted");
+                }
+                _ => {}
+            },
+
             DeviceEvent::Received { raw, response } => {
                 // Status reports arrive 5x a second; echoing them would bury
                 // everything else. They drive the readout instead.
@@ -107,22 +143,22 @@ impl Console {
                         Response::Error { .. } | Response::Alarm { .. } => LineKind::Error,
                         _ => LineKind::Received,
                     };
-                    let text = match &response {
+                    let text = match response {
                         Response::Error { code, message } => {
                             format!("error:{code} — {message}")
                         }
                         Response::Alarm { code, message } => {
                             format!("ALARM:{code} — {message}")
                         }
-                        _ => raw,
+                        _ => raw.clone(),
                     };
                     self.push(kind, text);
                 }
             }
-            DeviceEvent::Status(status) => return Some(status),
-            DeviceEvent::Error(msg) => self.push(LineKind::Error, msg),
+            // Drives the position readout, not the log.
+            DeviceEvent::Status(_) => {}
+            DeviceEvent::Error(msg) => self.push(LineKind::Error, msg.clone()),
         }
-        None
     }
 
     /// Draw the panel.
@@ -453,7 +489,7 @@ mod tests {
     fn status_reports_do_not_flood_the_scrollback() {
         let mut console = Console::default();
         for _ in 0..100 {
-            console.handle_event(DeviceEvent::Received {
+            console.handle_event(&DeviceEvent::Received {
                 raw: "<Idle|MPos:0.000,0.000,0.000>".into(),
                 response: Grbl11.parse_line("<Idle|MPos:0.000,0.000,0.000>"),
             });
@@ -464,7 +500,7 @@ mod tests {
     #[test]
     fn errors_are_expanded_with_their_meaning() {
         let mut console = Console::default();
-        console.handle_event(DeviceEvent::Received {
+        console.handle_event(&DeviceEvent::Received {
             raw: "error:9".into(),
             response: Grbl11.parse_line("error:9"),
         });
@@ -481,20 +517,58 @@ mod tests {
     fn connection_events_toggle_state() {
         let mut console = Console::default();
         assert!(!console.is_connected());
-        console.handle_event(DeviceEvent::Connected("mock".into()));
+        console.handle_event(&DeviceEvent::Connected("mock".into()));
         assert!(console.is_connected());
-        console.handle_event(DeviceEvent::Disconnected);
+        console.handle_event(&DeviceEvent::Disconnected);
         assert!(!console.is_connected());
     }
 
     #[test]
-    fn status_events_are_handed_back_to_the_app() {
+    fn status_events_drive_the_readout_not_the_log() {
+        // The app owns the position readout; the console must not also echo
+        // five status reports a second into the scrollback.
         let mut console = Console::default();
         let Response::Status(status) = Grbl11.parse_line("<Run|MPos:1.0,2.0,3.0>") else {
             panic!("expected status");
         };
-        let out = console.handle_event(DeviceEvent::Status(status));
-        assert_eq!(out.expect("status forwarded").state, MachineState::Run);
+        console.handle_event(&DeviceEvent::Status(status));
+        assert!(console.lines.is_empty());
+    }
+
+    #[test]
+    fn job_outcomes_are_logged_but_progress_is_not() {
+        use hburn_device::{JobFailure, JobProgress, JobState};
+
+        let mut console = Console::default();
+        let running = JobProgress {
+            state: JobState::Running,
+            lines_total: 100,
+            lines_acked: 42,
+            bytes_in_flight: 60,
+            failure: None,
+        };
+        for _ in 0..50 {
+            console.handle_event(&DeviceEvent::JobProgress(Box::new(running.clone())));
+        }
+        assert!(
+            console.lines.is_empty(),
+            "per-line progress flooded the log"
+        );
+
+        console.handle_event(&DeviceEvent::JobProgress(Box::new(JobProgress {
+            state: JobState::Failed,
+            failure: Some(JobFailure {
+                line_number: 7,
+                line: "G1 X9999".into(),
+                message: "error:15 — Jog target exceeds machine travel".into(),
+            }),
+            ..running
+        })));
+
+        let last = console.lines.last().expect("failure logged");
+        assert_eq!(last.kind, LineKind::Error);
+        assert!(last.text.contains("line 7"), "got {:?}", last.text);
+        assert!(last.text.contains("G1 X9999"), "got {:?}", last.text);
     }
 
     #[test]

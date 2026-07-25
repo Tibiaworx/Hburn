@@ -21,11 +21,15 @@
 
 pub mod dialect;
 pub mod status;
+pub mod stream;
 pub mod transport;
 
 pub use dialect::{Dialect, Grbl11, Response};
 pub use status::{MachineState, MachineStatus, Position};
-pub use transport::{MockTransport, SerialTransport, Transport, TransportError, list_ports};
+pub use stream::{JobFailure, JobProgress, JobState, JobStreamer};
+pub use transport::{
+    MockFaults, MockTransport, SerialTransport, Transport, TransportError, list_ports,
+};
 
 /// Errors surfaced by this crate.
 #[derive(Debug, thiserror::Error)]

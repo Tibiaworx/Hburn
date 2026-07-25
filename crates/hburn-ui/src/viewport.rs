@@ -50,7 +50,18 @@ impl Viewport {
     }
 
     /// Draw the canvas and process interaction.
-    pub fn ui(&mut self, ui: &mut egui::Ui) {
+    ///
+    /// When `toolpath` is given the canvas shows the generated job instead of
+    /// the document, so the operator is looking at what will actually run
+    /// rather than at what they drew.
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        doc: &hburn_doc::Document,
+        toolpath: Option<&hburn_toolpath::Toolpath>,
+        preview_limit: Option<usize>,
+        show_travels: bool,
+    ) {
         let available = ui.available_size();
         if available.x < 1.0 || available.y < 1.0 {
             return;
@@ -82,6 +93,28 @@ impl Viewport {
             viewport_px,
             &self.theme,
         );
+
+        match toolpath {
+            Some(toolpath) => {
+                hburn_render::build_job_bounds(&mut self.batch, toolpath, self.theme.out_of_bounds);
+                let head = hburn_render::build_toolpath(
+                    &mut self.batch,
+                    toolpath,
+                    doc,
+                    preview_limit,
+                    show_travels,
+                );
+                // Only mark the head while scrubbing; at full extent it would
+                // just sit on the last vertex and add noise.
+                if let Some(head) = head
+                    && preview_limit.is_some()
+                {
+                    hburn_render::build_head_marker(&mut self.batch, head, self.camera.px_per_mm);
+                }
+            }
+            None => hburn_render::build_document(&mut self.batch, doc, self.camera.px_per_mm),
+        }
+
         self.last_vertex_count = self.batch.len();
 
         let uniform = self.camera.uniform(viewport_px);

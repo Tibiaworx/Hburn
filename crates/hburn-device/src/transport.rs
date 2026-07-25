@@ -105,16 +105,50 @@ pub struct MockFaults {
     pub alarm_after: Option<(usize, u32)>,
 }
 
+/// Modal parser state, mirroring what a real GRBL board carries between lines.
+///
+/// Tracking this properly is what makes the mock usable as a correctness
+/// oracle. A mock that applied every coordinate absolutely would report the
+/// right position for an absolute-mode job and quietly wrong positions for a
+/// relative one — hiding exactly the class of bug that ruins a workpiece.
+#[derive(Debug, Clone, Copy)]
+struct Modal {
+    /// `G90` absolute (true) or `G91` incremental (false).
+    absolute: bool,
+    /// `G21` millimetres (true) or `G20` inches (false).
+    metric: bool,
+    feed: f64,
+    spindle: f64,
+    laser_on: bool,
+}
+
+impl Default for Modal {
+    fn default() -> Self {
+        // GRBL powers up in absolute millimetres with the laser off.
+        Self {
+            absolute: true,
+            metric: true,
+            feed: 0.0,
+            spindle: 0.0,
+            laser_on: false,
+        }
+    }
+}
+
 /// An in-process GRBL 1.1 emulator.
 ///
-/// Enough of a real controller to exercise the streaming state machine:
-/// line-buffered command handling with `ok` responses, real-time control
-/// characters, status reports on `?`, and injectable faults. It models the
-/// 128-byte receive buffer so character-counting accounting bugs show up here
-/// rather than as a ruined workpiece.
+/// Enough of a real controller to serve as the correctness oracle for the whole
+/// streaming layer: line-buffered commands with `ok` responses, real-time
+/// control characters, status reports, modal G90/G91 and G20/G21 handling,
+/// `$J=` jogging, alarm lockout, and injectable faults. It models the 128-byte
+/// receive buffer so character-counting accounting bugs surface here rather
+/// than as a ruined workpiece.
 ///
-/// It is *not* a motion simulator: reported position is whatever the last
-/// `G0`/`G1` asked for, applied instantly.
+/// What it is **not** is a motion simulator. Moves are applied instantly with
+/// no acceleration, no travel time and no soft limits, so it cannot answer
+/// "how long will this take" or "will this crash the gantry". It answers
+/// "did the right bytes arrive, in the right order, and would a real parser
+/// end up where we think it did".
 pub struct MockTransport {
     outgoing: VecDeque<u8>,
     line_buffer: Vec<u8>,
@@ -124,6 +158,7 @@ pub struct MockTransport {
     commands_seen: usize,
     state: crate::MachineState,
     position: crate::Position,
+    modal: Modal,
     faults: MockFaults,
     /// Commands received, in order — the assertion surface for tests.
     pub history: Vec<String>,
@@ -153,6 +188,7 @@ impl MockTransport {
             commands_seen: 0,
             state: crate::MachineState::Idle,
             position: crate::Position::default(),
+            modal: Modal::default(),
             faults,
             history: Vec::new(),
         };
@@ -180,10 +216,34 @@ impl MockTransport {
     fn emit_status(&mut self) {
         let free = self.rx_capacity.saturating_sub(self.rx_used);
         let report = format!(
-            "<{:?}|MPos:{:.3},{:.3},{:.3}|Bf:15,{}|FS:0,0>",
-            self.state, self.position.x, self.position.y, self.position.z, free
+            "<{:?}|MPos:{:.3},{:.3},{:.3}|Bf:15,{}|FS:{},{}>",
+            self.state,
+            self.position.x,
+            self.position.y,
+            self.position.z,
+            free,
+            self.modal.feed.round(),
+            self.modal.spindle.round(),
         );
         self.emit(&report);
+    }
+
+    /// Current modal position, for assertions.
+    #[must_use]
+    pub fn position(&self) -> crate::Position {
+        self.position
+    }
+
+    /// Whether the parser is in absolute (`G90`) mode.
+    #[must_use]
+    pub fn is_absolute(&self) -> bool {
+        self.modal.absolute
+    }
+
+    /// Whether the laser is currently enabled (`M3`/`M4` without `M5`).
+    #[must_use]
+    pub fn laser_on(&self) -> bool {
+        self.modal.laser_on
     }
 
     /// Handle a real-time byte. These bypass the line buffer entirely, which is
@@ -250,7 +310,7 @@ impl MockTransport {
             return;
         }
 
-        self.apply_motion(trimmed);
+        self.apply_block(trimmed);
         self.emit("ok");
 
         if let Some((after, code)) = self.faults.alarm_after
@@ -261,18 +321,87 @@ impl MockTransport {
         }
     }
 
-    /// Crude modal-free parse of X/Y/Z words, applied instantly.
-    fn apply_motion(&mut self, line: &str) {
+    /// Execute one G-code block against the modal state.
+    ///
+    /// Motion is applied instantly — there is no acceleration model — but the
+    /// *interpretation* of each word matches a real parser: `G91` makes
+    /// coordinates incremental, `G20` makes them inches, and unspecified axes
+    /// hold their previous value rather than snapping to zero.
+    fn apply_block(&mut self, line: &str) {
+        // `$J=` jogs run outside the modal G-code state. GRBL parses their
+        // G90/G91 and units locally and discards them afterwards, which is the
+        // whole reason jogging uses `$J=` rather than a bare `G91 G0`: a jog
+        // must not be able to leave the parser in relative mode and corrupt the
+        // coordinates of the next job.
+        if let Some(jog) = line.strip_prefix("$J=") {
+            let mut scratch = self.modal;
+            // GRBL defaults a jog to incremental unless the line says otherwise.
+            scratch.absolute = false;
+            self.execute_words(jog, &mut scratch);
+            return;
+        }
+
+        let mut modal = self.modal;
+        self.execute_words(line, &mut modal);
+        self.modal = modal;
+    }
+
+    /// Apply every word in a block against `modal`, moving the head.
+    fn execute_words(&mut self, line: &str, modal: &mut Modal) {
+        // Collect axis words first: a block sets modes and coordinates in one
+        // line, and the modes apply to the coordinates in the same block.
+        let mut target: [Option<f64>; 3] = [None; 3];
+
         for word in line.split_whitespace() {
-            let (axis, rest) = word.split_at(1.min(word.len()));
-            let Ok(v) = rest.parse::<f64>() else { continue };
-            match axis {
-                "X" | "x" => self.position.x = v,
-                "Y" | "y" => self.position.y = v,
-                "Z" | "z" => self.position.z = v,
+            let mut chars = word.chars();
+            let Some(letter) = chars.next() else { continue };
+            let rest: String = chars.collect();
+            let value = rest.trim().parse::<f64>().ok();
+
+            match letter.to_ascii_uppercase() {
+                'G' => match value {
+                    Some(v) if (v - 20.0).abs() < f64::EPSILON => modal.metric = false,
+                    Some(v) if (v - 21.0).abs() < f64::EPSILON => modal.metric = true,
+                    Some(v) if (v - 90.0).abs() < f64::EPSILON => modal.absolute = true,
+                    Some(v) if (v - 91.0).abs() < f64::EPSILON => modal.absolute = false,
+                    _ => {}
+                },
+                'M' => match value {
+                    Some(v) if (v - 3.0).abs() < f64::EPSILON || (v - 4.0).abs() < f64::EPSILON => {
+                        modal.laser_on = true;
+                    }
+                    Some(v) if (v - 5.0).abs() < f64::EPSILON => modal.laser_on = false,
+                    _ => {}
+                },
+                'F' => {
+                    if let Some(v) = value {
+                        modal.feed = v;
+                    }
+                }
+                'S' => {
+                    if let Some(v) = value {
+                        modal.spindle = v;
+                    }
+                }
+                'X' => target[0] = value,
+                'Y' => target[1] = value,
+                'Z' => target[2] = value,
                 _ => {}
             }
         }
+
+        let scale = if modal.metric { 1.0 } else { 25.4 };
+        let current = [self.position.x, self.position.y, self.position.z];
+        let mut next = current;
+
+        for axis in 0..3 {
+            if let Some(v) = target[axis] {
+                let v = v * scale;
+                next[axis] = if modal.absolute { v } else { current[axis] + v };
+            }
+        }
+
+        self.position = crate::Position::new(next[0], next[1], next[2]);
     }
 }
 
@@ -451,6 +580,158 @@ mod tests {
         // The half-sent line must not resurface as a command.
         mock.write(b"\n").unwrap();
         assert!(mock.history.is_empty() || mock.history == vec![""]);
+    }
+
+    #[test]
+    fn g91_makes_coordinates_incremental() {
+        // The gap that made this mock unusable as an oracle: two relative
+        // X10 moves must land at 20, not both at 10.
+        let mut mock = MockTransport::new();
+        drain(&mut mock);
+        mock.write(b"G91\n").unwrap();
+        mock.write(b"G1 X10\n").unwrap();
+        mock.write(b"G1 X10\n").unwrap();
+        drain(&mut mock);
+
+        assert!(!mock.is_absolute());
+        assert!(
+            (mock.position().x - 20.0).abs() < 1e-9,
+            "got {:?}",
+            mock.position()
+        );
+    }
+
+    #[test]
+    fn g90_restores_absolute_coordinates() {
+        let mut mock = MockTransport::new();
+        drain(&mut mock);
+        mock.write(b"G91\nG1 X10\nG90\nG1 X10\n").unwrap();
+        drain(&mut mock);
+        assert!(
+            (mock.position().x - 10.0).abs() < 1e-9,
+            "got {:?}",
+            mock.position()
+        );
+    }
+
+    #[test]
+    fn modal_state_persists_between_lines() {
+        // A bare "X20 Y5" with no G word must reuse the previous motion mode,
+        // which is what makes the post-processor's modal suppression safe.
+        let mut mock = MockTransport::new();
+        drain(&mut mock);
+        mock.write(b"G1 X10 Y10 F600\n").unwrap();
+        mock.write(b"X20 Y5\n").unwrap();
+        drain(&mut mock);
+
+        let p = mock.position();
+        assert!(
+            (p.x - 20.0).abs() < 1e-9 && (p.y - 5.0).abs() < 1e-9,
+            "got {p:?}"
+        );
+    }
+
+    #[test]
+    fn unspecified_axes_hold_their_value() {
+        let mut mock = MockTransport::new();
+        drain(&mut mock);
+        mock.write(b"G0 X10 Y20\n").unwrap();
+        mock.write(b"G0 X30\n").unwrap(); // Y omitted
+        drain(&mut mock);
+
+        let p = mock.position();
+        assert!((p.y - 20.0).abs() < 1e-9, "Y snapped to zero: {p:?}");
+    }
+
+    #[test]
+    fn g20_switches_to_inches() {
+        let mut mock = MockTransport::new();
+        drain(&mut mock);
+        mock.write(b"G20\nG0 X1\n").unwrap();
+        drain(&mut mock);
+        assert!(
+            (mock.position().x - 25.4).abs() < 1e-9,
+            "1 inch should be 25.4mm, got {:?}",
+            mock.position()
+        );
+    }
+
+    #[test]
+    fn jog_does_not_leak_relative_mode_into_the_next_job() {
+        // This is why jogging uses $J= rather than "G91 G0". If a jog could
+        // leave the parser in G91, the first move of the next job would be
+        // interpreted as an offset and land somewhere unpredictable.
+        let mut mock = MockTransport::new();
+        drain(&mut mock);
+        mock.write(b"G0 X50 Y50\n").unwrap();
+        mock.write(b"$J=G91 G21 X10 F1000\n").unwrap();
+        drain(&mut mock);
+
+        assert!(mock.is_absolute(), "jog leaked G91 into the modal state");
+        let p = mock.position();
+        assert!((p.x - 60.0).abs() < 1e-9, "jog should be relative: {p:?}");
+
+        // The next absolute move must be interpreted absolutely.
+        mock.write(b"G0 X10\n").unwrap();
+        drain(&mut mock);
+        assert!(
+            (mock.position().x - 10.0).abs() < 1e-9,
+            "got {:?}",
+            mock.position()
+        );
+    }
+
+    #[test]
+    fn laser_and_feed_state_is_tracked() {
+        let mut mock = MockTransport::new();
+        drain(&mut mock);
+        assert!(!mock.laser_on());
+
+        mock.write(b"M4\nG1 X10 F1200 S750\n").unwrap();
+        drain(&mut mock);
+        assert!(mock.laser_on());
+
+        mock.write(b"?").unwrap();
+        let Response::Status(s) = drain(&mut mock).remove(0) else {
+            panic!("expected status");
+        };
+        assert_eq!(s.feed_rate, Some(1200.0));
+        assert_eq!(s.spindle_speed, Some(750.0));
+
+        mock.write(b"M5\n").unwrap();
+        drain(&mut mock);
+        assert!(!mock.laser_on());
+    }
+
+    #[test]
+    fn a_posted_program_ends_where_it_started() {
+        // A closed square emitted by hburn-post: absolute mode, modal words
+        // suppressed after the first cut. Round-tripping it through the mock
+        // must return the head to the starting corner.
+        let mut mock = MockTransport::new();
+        drain(&mut mock);
+        for line in [
+            "G90",
+            "G21",
+            "M5",
+            "M4",
+            "G0 X10 Y10",
+            "G1 X30 Y10 F600 S750",
+            "X30 Y30",
+            "X10 Y30",
+            "X10 Y10",
+            "M5",
+        ] {
+            mock.write(format!("{line}\n").as_bytes()).unwrap();
+        }
+        drain(&mut mock);
+
+        let p = mock.position();
+        assert!(
+            (p.x - 10.0).abs() < 1e-9 && (p.y - 10.0).abs() < 1e-9,
+            "square did not close: {p:?}"
+        );
+        assert!(!mock.laser_on(), "program left the laser on");
     }
 
     #[test]

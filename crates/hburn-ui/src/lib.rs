@@ -12,6 +12,8 @@
 pub mod app;
 pub mod console;
 pub mod device_worker;
+pub mod job;
+pub mod layers;
 pub mod viewport;
 
 /// Multisampling level for the window.

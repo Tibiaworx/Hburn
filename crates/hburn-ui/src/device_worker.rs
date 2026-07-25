@@ -13,8 +13,8 @@
 
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use hburn_device::{
-    Dialect, Grbl11, MachineState, MachineStatus, MockTransport, Response, SerialTransport,
-    Transport,
+    Dialect, Grbl11, JobProgress, JobStreamer, MachineState, MachineStatus, MockTransport,
+    Response, SerialTransport, Transport,
 };
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -33,6 +33,14 @@ pub enum DeviceCommand {
     Send(String),
     /// Write a real-time byte immediately, ahead of anything queued.
     Realtime(u8),
+    /// Stream a complete G-code program.
+    RunJob(String),
+    /// Feed hold the running job.
+    PauseJob,
+    /// Resume after a feed hold.
+    ResumeJob,
+    /// Stop the running job and soft-reset the controller.
+    AbortJob,
 }
 
 /// Notifications from the device thread to the UI.
@@ -49,6 +57,8 @@ pub enum DeviceEvent {
     },
     /// A decoded status report.
     Status(Box<MachineStatus>),
+    /// Job streaming progress.
+    JobProgress(Box<JobProgress>),
     /// Something went wrong; the transport may have been dropped.
     Error(String),
 }
@@ -163,6 +173,10 @@ struct Worker {
     partial: Vec<u8>,
     last_poll: Instant,
     state: MachineState,
+    /// The job currently streaming, if any.
+    job: Option<JobStreamer>,
+    /// Last progress reported, so unchanged snapshots are not re-sent.
+    last_progress: Option<JobProgress>,
 }
 
 fn run(commands: &Receiver<DeviceCommand>, tx: &Sender<DeviceEvent>, waker: &Waker) {
@@ -173,6 +187,8 @@ fn run(commands: &Receiver<DeviceCommand>, tx: &Sender<DeviceEvent>, waker: &Wak
         partial: Vec::new(),
         last_poll: Instant::now(),
         state: MachineState::Disconnected,
+        job: None,
+        last_progress: None,
     };
 
     loop {
@@ -191,17 +207,20 @@ fn run(commands: &Receiver<DeviceCommand>, tx: &Sender<DeviceEvent>, waker: &Wak
             }
         }
 
-        // 2. Service the transport.
-        let did_work = worker.pump(events);
+        // 2. Push job lines while the firmware's buffer has room.
+        let sent = worker.pump_job(events);
 
-        // 3. Poll for status on schedule.
+        // 3. Service the transport.
+        let received = worker.pump(events);
+
+        // 4. Poll for status on schedule.
         if worker.transport.is_some() && worker.last_poll.elapsed() >= STATUS_POLL_INTERVAL {
             worker.last_poll = Instant::now();
             let byte = worker.dialect.status_query_byte();
             worker.write_raw(&[byte], events);
         }
 
-        if !did_work {
+        if !sent && !received {
             std::thread::sleep(IDLE_SLEEP);
         }
     }
@@ -237,8 +256,95 @@ impl Worker {
             DeviceCommand::Realtime(byte) => {
                 self.write_raw(&[byte], events);
             }
+
+            DeviceCommand::RunJob(program) => {
+                if self.transport.is_none() {
+                    events.emit(DeviceEvent::Error("not connected".into()));
+                } else if self.state.needs_attention() {
+                    // Refuse rather than let the firmware reject every line
+                    // with error:9 and bury the real cause in scrollback.
+                    events.emit(DeviceEvent::Error(
+                        "machine is in alarm; home ($H) or unlock ($X) first".into(),
+                    ));
+                } else {
+                    let mut streamer = JobStreamer::new(&program, self.dialect.rx_buffer_size());
+                    streamer.start();
+                    events.emit(DeviceEvent::JobProgress(Box::new(streamer.progress())));
+                    self.job = Some(streamer);
+                }
+            }
+
+            DeviceCommand::PauseJob => {
+                if let Some(job) = self.job.as_mut() {
+                    job.pause();
+                }
+                self.write_raw(&[self.dialect.feed_hold_byte()], events);
+            }
+
+            DeviceCommand::ResumeJob => {
+                if let Some(job) = self.job.as_mut() {
+                    job.resume();
+                }
+                self.write_raw(&[self.dialect.resume_byte()], events);
+            }
+
+            DeviceCommand::AbortJob => {
+                if let Some(job) = self.job.as_mut() {
+                    job.abort();
+                }
+                // A soft reset is the only way to stop motion already queued in
+                // the planner. Without it, aborting merely stops *sending* and
+                // the machine finishes whatever is buffered.
+                self.write_raw(&[self.dialect.soft_reset_byte()], events);
+                self.report_progress(events);
+                self.job = None;
+            }
         }
         true
+    }
+
+    /// Push as many job lines as the firmware's buffer will take.
+    ///
+    /// Returns whether anything was sent.
+    fn pump_job(&mut self, events: &EventSink<'_>) -> bool {
+        let Some(job) = self.job.as_mut() else {
+            return false;
+        };
+
+        let mut lines = Vec::new();
+        while let Some(line) = job.next_line() {
+            lines.push(line);
+        }
+
+        let sent = !lines.is_empty();
+        for line in lines {
+            if !self.write_raw(format!("{line}\n").as_bytes(), events) {
+                break;
+            }
+        }
+
+        self.report_progress(events);
+
+        // Retire a finished job so its final state is reported exactly once.
+        if self.job.as_ref().is_some_and(|j| j.state().is_finished()) {
+            self.job = None;
+        }
+
+        sent
+    }
+
+    /// Emit progress, but only when it actually changed.
+    ///
+    /// The send loop runs at thousands of iterations a second; forwarding an
+    /// identical snapshot each time would swamp the UI channel and, through the
+    /// waker, request a repaint on every one.
+    fn report_progress(&mut self, events: &EventSink<'_>) {
+        let Some(job) = self.job.as_ref() else { return };
+        let progress = job.progress();
+        if self.last_progress.as_ref() != Some(&progress) {
+            self.last_progress = Some(progress.clone());
+            events.emit(DeviceEvent::JobProgress(Box::new(progress)));
+        }
     }
 
     fn attach(&mut self, transport: Box<dyn Transport>, events: &EventSink<'_>) {
@@ -304,6 +410,23 @@ impl Worker {
                 self.state = status.state;
                 events.emit(DeviceEvent::Status(status.clone()));
             }
+
+            // Feed the streamer first: an `ok` frees buffer space, and an
+            // error must stop the job before any further line is queued.
+            if let Some(job) = self.job.as_mut() {
+                job.on_response(&response);
+            }
+            self.report_progress(events);
+            if self.job.as_ref().is_some_and(|j| j.state().is_finished()) {
+                // A rejected line means the machine is already executing past
+                // the failure, so stop it rather than leaving it to run on.
+                if self.job.as_ref().is_some_and(|j| j.failure().is_some()) {
+                    let reset = self.dialect.soft_reset_byte();
+                    self.write_raw(&[reset], events);
+                }
+                self.job = None;
+            }
+
             events.emit(DeviceEvent::Received { raw, response });
         }
 

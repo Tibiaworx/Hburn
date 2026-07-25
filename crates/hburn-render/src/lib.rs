@@ -16,9 +16,13 @@
 pub mod bed;
 pub mod camera;
 pub mod line_batch;
+pub mod overlay;
 pub mod scene;
 
 pub use bed::{CanvasTheme, build_bed, nice_grid_spacing};
 pub use camera::{Camera, CameraUniform, MAX_PX_PER_MM, MIN_PX_PER_MM};
 pub use line_batch::{LineBatch, Vertex};
+pub use overlay::{
+    HEAD_COLOR, TRAVEL_COLOR, build_document, build_head_marker, build_job_bounds, build_toolpath,
+};
 pub use scene::SceneRenderer;

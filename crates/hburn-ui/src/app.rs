@@ -3,18 +3,23 @@
 use crate::MSAA_SAMPLES;
 use crate::console::Console;
 use crate::device_worker::{DeviceEvent, DeviceHandle};
+use crate::job::JobPanel;
+use crate::layers::LayersPanel;
 use crate::viewport::Viewport;
 use egui_dock::{DockArea, DockState, NodeIndex};
 use hburn_device::MachineStatus;
+use hburn_doc::Document;
 use hburn_geom::{Unit, Vec2};
+use hburn_import::SvgOptions;
 use hburn_render::SceneRenderer;
 use std::time::Duration;
 
-/// Panels that can be docked. Later milestones add Layers, Properties, Preview
-/// and Library here.
+/// Panels that can be docked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Canvas,
+    Layers,
+    Job,
     Console,
 }
 
@@ -22,6 +27,8 @@ impl Tab {
     fn title(self) -> &'static str {
         match self {
             Self::Canvas => "Canvas",
+            Self::Layers => "Cuts & Layers",
+            Self::Job => "Job",
             Self::Console => "Console",
         }
     }
@@ -29,24 +36,25 @@ impl Tab {
 
 /// Redraw interval while a machine is connected.
 ///
-/// Status arrives at 5 Hz but position readouts, and the head-position marker
-/// that arrives in M3, want to look continuous — so repaint faster than the
-/// data rate. egui is otherwise fully reactive and idles at zero CPU when
-/// nothing is connected.
+/// Status arrives at 5 Hz but the position readout and the head marker want to
+/// look continuous, so repaint faster than the data rate. egui is otherwise
+/// fully reactive and idles at zero CPU when nothing is attached.
 const CONNECTED_REPAINT: Duration = Duration::from_millis(33);
 
-/// Reference DPI used to express zoom as a percentage in the status bar.
-/// 96 dpi = 3.7795 px/mm, the CSS reference pixel.
+/// Reference DPI for the zoom percentage: 96 dpi = 3.7795 px/mm.
 const PX_PER_MM_AT_100_PERCENT: f64 = 96.0 / 25.4;
 
 pub struct HburnApp {
     dock: DockState<Tab>,
+    doc: Document,
     viewport: Viewport,
+    layers: LayersPanel,
+    job: JobPanel,
     console: Console,
     device: DeviceHandle,
     status: Option<MachineStatus>,
     unit: Unit,
-    /// Deferred until a frame knows the real viewport size.
+    svg_options: SvgOptions,
     needs_fit: bool,
 }
 
@@ -71,9 +79,6 @@ impl HburnApp {
             render_state.target_format,
             MSAA_SAMPLES,
         );
-
-        // egui owns the resource for the renderer's lifetime; paint callbacks
-        // borrow it back out of this type map each frame.
         render_state
             .renderer
             .write()
@@ -81,12 +86,20 @@ impl HburnApp {
             .insert(renderer);
 
         let mut dock = DockState::new(vec![Tab::Canvas]);
+        let [_, right] = dock.main_surface_mut().split_right(
+            NodeIndex::root(),
+            0.66,
+            vec![Tab::Layers, Tab::Job],
+        );
         dock.main_surface_mut()
-            .split_right(NodeIndex::root(), 0.68, vec![Tab::Console]);
+            .split_below(right, 0.55, vec![Tab::Console]);
 
         Self {
             dock,
+            doc: Document::new(),
             viewport: Viewport::default(),
+            layers: LayersPanel::default(),
+            job: JobPanel::default(),
             console: Console::default(),
             // Wake the frame loop whenever the machine says something.
             // Without this the UI never notices a connection completing.
@@ -96,21 +109,65 @@ impl HburnApp {
             }),
             status: None,
             unit: Unit::Millimeters,
+            svg_options: SvgOptions::default(),
             needs_fit: true,
         }
     }
 
-    /// Drain the device thread into the console and status readout.
+    /// Drain the device thread into the console, readout and job progress.
     fn pump_device(&mut self) {
         for event in self.device.poll() {
-            let disconnected = matches!(event, DeviceEvent::Disconnected);
-            if let Some(status) = self.console.handle_event(event) {
-                self.status = Some(*status);
+            self.console.handle_event(&event);
+            match &event {
+                DeviceEvent::Status(status) => self.status = Some((**status).clone()),
+                DeviceEvent::JobProgress(progress) => {
+                    self.job.progress = Some((**progress).clone());
+                }
+                DeviceEvent::Disconnected => {
+                    // Otherwise the readout keeps showing the last known
+                    // position of a machine that is no longer attached.
+                    self.status = None;
+                    self.job.progress = None;
+                }
+                _ => {}
             }
-            if disconnected {
-                // Otherwise the readout would keep showing the last known
-                // position of a machine that is no longer attached.
-                self.status = None;
+        }
+    }
+
+    /// Load a file given on the command line, or dropped onto the window.
+    ///
+    /// Also what makes "Open with Hburn" work from the file manager.
+    pub fn open_path(&mut self, path: &std::path::Path) {
+        self.import_path(path);
+    }
+
+    /// Load an SVG, replacing the current document.
+    fn import_svg(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("SVG", &["svg"])
+            .pick_file()
+        else {
+            return;
+        };
+        self.import_path(&path);
+    }
+
+    fn import_path(&mut self, path: &std::path::Path) {
+        match hburn_import::import_file(path, &self.svg_options) {
+            Ok(mut doc) => {
+                // Preserve the bed size the user is working with; only the
+                // artwork comes from the file.
+                doc.meta = self.doc.meta.clone();
+                self.doc = doc;
+                self.job.invalidate();
+                self.job.progress = None;
+                self.needs_fit = true;
+                log::info!("imported {}", path.display());
+            }
+            Err(e) => {
+                log::error!("import failed: {e}");
+                self.console
+                    .push_notice_error(format!("import failed: {e}"));
             }
         }
     }
@@ -119,6 +176,11 @@ impl HburnApp {
         egui::Panel::top("hburn-menu").show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("File", |ui| {
+                    if ui.button("Import SVG…").clicked() {
+                        ui.close();
+                        self.import_svg();
+                    }
+                    ui.separator();
                     if ui.button("Quit").clicked() {
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                     }
@@ -131,6 +193,29 @@ impl HburnApp {
                     ui.separator();
                     ui.radio_value(&mut self.unit, Unit::Millimeters, "Millimeters");
                     ui.radio_value(&mut self.unit, Unit::Inches, "Inches");
+                });
+                ui.menu_button("Machine", |ui| {
+                    ui.label("Bed size");
+                    ui.add(
+                        egui::DragValue::new(&mut self.doc.meta.bed_width)
+                            .range(10.0..=2000.0)
+                            .prefix("W "),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut self.doc.meta.bed_height)
+                            .range(10.0..=2000.0)
+                            .prefix("H "),
+                    );
+                    ui.separator();
+                    ui.label("Max power value ($30)").on_hover_text(
+                        "Must match the machine's $30 setting. A mismatch is the \
+                             most common cause of a laser that barely marks, or one \
+                             that runs everything at full power.",
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut self.job.profile.max_spindle_value)
+                            .range(1.0..=100_000.0),
+                    );
                 });
                 ui.menu_button("Help", |ui| {
                     ui.label("Hburn — laser design and control");
@@ -158,14 +243,12 @@ impl HburnApp {
                     self.viewport.camera.px_per_mm * 100.0 / PX_PER_MM_AT_100_PERCENT
                 ));
                 ui.separator();
-                ui.weak(format!("{} verts", self.viewport.last_vertex_count));
+                ui.weak(format!("{} shapes", self.doc.len()));
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let bed = self.viewport.bed;
                     ui.weak(format!(
                         "bed {:.0} × {:.0} mm",
-                        bed.x1 - bed.x0,
-                        bed.y1 - bed.y0
+                        self.doc.meta.bed_width, self.doc.meta.bed_height
                     ));
                 });
             });
@@ -174,14 +257,8 @@ impl HburnApp {
 }
 
 impl eframe::App for HburnApp {
-    /// Runs before every `ui` call, and also when the window is hidden but a
-    /// repaint was requested. Draining the device thread here means machine
-    /// state stays current even when nothing is being drawn.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.pump_device();
-
-        // Keep the frame loop alive while a machine is attached; otherwise let
-        // egui idle so a disconnected Hburn costs no CPU.
         if self.console.is_connected() {
             ctx.request_repaint_after(CONNECTED_REPAINT);
         }
@@ -191,9 +268,16 @@ impl eframe::App for HburnApp {
         self.menu_bar(ui);
         self.status_bar(ui);
 
+        // Keep the canvas bed in step with the machine profile.
+        self.viewport.bed =
+            hburn_geom::Rect::new(0.0, 0.0, self.doc.meta.bed_width, self.doc.meta.bed_height);
+
         let style = egui_dock::Style::from_egui(ui.style().as_ref());
         let mut viewer = Viewer {
+            doc: &mut self.doc,
             viewport: &mut self.viewport,
+            layers: &mut self.layers,
+            job: &mut self.job,
             console: &mut self.console,
             device: &self.device,
             status: self.status.as_ref(),
@@ -211,9 +295,12 @@ impl eframe::App for HburnApp {
     }
 }
 
-/// Borrows the app's panels for the duration of one `DockArea` pass.
+/// Borrows the app's state for the duration of one `DockArea` pass.
 struct Viewer<'a> {
+    doc: &'a mut Document,
     viewport: &'a mut Viewport,
+    layers: &'a mut LayersPanel,
+    job: &'a mut JobPanel,
     console: &'a mut Console,
     device: &'a DeviceHandle,
     status: Option<&'a MachineStatus>,
@@ -244,8 +331,40 @@ impl egui_dock::TabViewer for Viewer<'_> {
                         *self.needs_fit = false;
                     }
                 }
-                self.viewport.ui(ui);
+
+                let preview = if self.job.show_preview {
+                    self.job.toolpath.as_ref()
+                } else {
+                    None
+                };
+                self.viewport.ui(
+                    ui,
+                    self.doc,
+                    preview,
+                    self.job.preview_limit(),
+                    self.job.show_travels,
+                );
             }
+
+            Tab::Layers => {
+                // Changing a cut setting invalidates any generated toolpath:
+                // showing a preview that no longer matches what would be cut is
+                // worse than showing none.
+                if self.layers.ui(ui, self.doc) {
+                    self.job.invalidate();
+                }
+            }
+
+            Tab::Job => {
+                self.job.ui(
+                    ui,
+                    self.doc,
+                    self.device,
+                    self.status,
+                    self.console.is_connected(),
+                );
+            }
+
             Tab::Console => self.console.ui(ui, self.device, self.status),
         }
     }

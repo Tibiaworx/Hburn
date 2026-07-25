@@ -24,10 +24,19 @@ fn main() -> anyhow::Result<()> {
         ..Default::default()
     };
 
+    // Accept a file to open, so "Open with Hburn" and drag-onto-exe work.
+    let open: Option<std::path::PathBuf> = std::env::args_os().nth(1).map(Into::into);
+
     eframe::run_native(
         "Hburn",
         options,
-        Box::new(|cc| Ok(Box::new(hburn_ui::HburnApp::new(cc)))),
+        Box::new(move |cc| {
+            let mut app = hburn_ui::HburnApp::new(cc);
+            if let Some(path) = open {
+                app.open_path(&path);
+            }
+            Ok(Box::new(app))
+        }),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))
     .context("failed to start the Hburn window")
