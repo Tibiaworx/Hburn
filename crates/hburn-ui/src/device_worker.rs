@@ -1,7 +1,7 @@
 //! The device thread.
 //!
 //! The transport is owned by a dedicated thread and never touched from the UI.
-//! This is not tidiness â€” it is the difference between a smooth job and a
+//! This is not tidiness — it is the difference between a smooth job and a
 //! ruined workpiece. egui redraws on demand and can stall for tens of
 //! milliseconds behind a font atlas rebuild or a file dialog; a laser mid-cut
 //! cannot wait for that. Keeping the transport on its own thread means status
@@ -55,7 +55,7 @@ pub enum DeviceEvent {
 
 /// How often to ask the machine where it is.
 ///
-/// 5 Hz is the documented ceiling for classic GRBL â€” polling harder floods the
+/// 5 Hz is the documented ceiling for classic GRBL — polling harder floods the
 /// serial link and starves the motion planner of the very G-code it is trying
 /// to report progress on.
 const STATUS_POLL_INTERVAL: Duration = Duration::from_millis(200);
@@ -78,7 +78,7 @@ pub struct DeviceHandle {
 impl DeviceHandle {
     /// Spawn the device thread with no wake callback.
     ///
-    /// Only appropriate when the caller polls on its own schedule â€” tests, or
+    /// Only appropriate when the caller polls on its own schedule — tests, or
     /// a headless job runner. A reactive UI must use
     /// [`DeviceHandle::spawn_with_waker`].
     #[must_use]
@@ -88,7 +88,7 @@ impl DeviceHandle {
 
     /// Spawn the device thread, calling `waker` after every event it emits.
     ///
-    /// This is not an optimization â€” it is required for correctness with a
+    /// This is not an optimization — it is required for correctness with a
     /// reactive UI. egui only runs a frame when something asks it to. Without a
     /// waker the sequence deadlocks: the user clicks Connect, egui goes idle,
     /// the device thread emits `Connected` into the channel, and nothing ever
@@ -112,7 +112,7 @@ impl DeviceHandle {
         }
     }
 
-    /// Send a command. Fails silently if the thread has gone away â€” the UI
+    /// Send a command. Fails silently if the thread has gone away — the UI
     /// learns about that from the event stream instead.
     pub fn send(&self, cmd: DeviceCommand) {
         if self.commands.send(cmd).is_err() {
@@ -140,7 +140,7 @@ impl Drop for DeviceHandle {
 /// Event channel paired with the wake callback.
 ///
 /// Every emission goes through here so that waking the UI cannot be forgotten
-/// at an individual call site â€” which is exactly the bug this type exists to
+/// at an individual call site — which is exactly the bug this type exists to
 /// prevent.
 struct EventSink<'a> {
     tx: &'a Sender<DeviceEvent>,

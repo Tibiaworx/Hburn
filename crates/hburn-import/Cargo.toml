@@ -9,5 +9,6 @@ description = "SVG, DXF, raster and LightBurn project import for Hburn"
 [dependencies]
 hburn-geom.workspace = true
 hburn-doc.workspace = true
+usvg.workspace = true
 thiserror.workspace = true
 log.workspace = true

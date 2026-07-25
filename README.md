@@ -7,8 +7,10 @@ GRBL-family firmware: classic GRBL 1.1, grblHAL, and FluidNC. One application fo
 whole job — design the artwork, assign per-layer cut settings, generate optimized
 toolpaths, and stream them to the machine with live feedback.
 
-> **Status: M0.** The foundations are in place and the app runs. It cannot cut anything
-> yet — toolpath generation and G-code output land in M3. See the roadmap below.
+> **Status: mid vertical slice to first cut.** The headless pipeline is complete — an SVG
+> imports, gets cut settings, and comes out as runnable GRBL G-code, all verified in tests
+> with no GUI and no hardware. Still to wire up: job streaming and the UI front end, so the
+> app cannot yet send a job to a machine.
 
 ## Building
 
@@ -33,16 +35,25 @@ hardware.
 
 | Crate | Responsibility | Status |
 |---|---|---|
-| `hburn-geom` | 2D primitives, flattening, polylines, containment analysis | M0 ✅ |
-| `hburn-doc` | Document model, layers, cut settings, undo/redo | M1 |
-| `hburn-import` | SVG, DXF, raster, `.lbrn` import; bitmap tracing | M2 |
-| `hburn-raster` | Image adjustment, dithering, scanline generation | M4 |
-| `hburn-toolpath` | Cut settings + geometry → device-neutral toolpath IR | M3 |
-| `hburn-post` | Toolpath IR → G-code, per dialect | M3 |
-| `hburn-device` | Transports, firmware dialects, streaming state machine | M0 ✅ |
-| `hburn-render` | wgpu scene renderer for the canvas | M0 ✅ |
-| `hburn-ui` | egui panels, tools, viewport interaction | M0 ✅ |
-| `hburn-app` | Binary entry point | M0 ✅ |
+| `hburn-geom` | 2D primitives, flattening, polylines, containment analysis | ✅ |
+| `hburn-doc` | Document model, layers, cut settings | ✅ (undo/redo pending) |
+| `hburn-import` | SVG import with colour→layer mapping | ✅ (DXF, raster pending) |
+| `hburn-raster` | Image adjustment, dithering, scanline generation | pending |
+| `hburn-toolpath` | Cut settings + geometry → device-neutral toolpath IR | ✅ (Line mode) |
+| `hburn-post` | Toolpath IR → G-code, per dialect | ✅ (GRBL) |
+| `hburn-device` | Transports, firmware dialects, streaming state machine | ✅ (streamer pending) |
+| `hburn-render` | wgpu scene renderer for the canvas | ✅ (preview pending) |
+| `hburn-ui` | egui panels, tools, viewport interaction | ✅ (job control pending) |
+| `hburn-app` | Binary entry point | ✅ |
+
+The headless path — import → document → toolpath → G-code — is complete and covered by an
+end-to-end test that runs in CI with no window and no laser attached:
+
+```bash
+cargo test -p hburn-post --test end_to_end -- --nocapture
+```
+
+That prints the actual bytes a 20mm calibration square would send to a machine.
 
 ```
 import ──▶ Document ──▶ Resolve ──▶ Toolpath IR ──▶ Post ──▶ G-code ──▶ Device
