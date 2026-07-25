@@ -15,9 +15,12 @@
 
 pub mod bed;
 pub mod camera;
+pub mod image_pipeline;
 pub mod line_batch;
 pub mod overlay;
 pub mod scene;
+
+pub use image_pipeline::{ImageDraw, ImageRenderer};
 
 pub use bed::{CanvasTheme, build_bed, nice_grid_spacing};
 pub use camera::{Camera, CameraUniform, MAX_PX_PER_MM, MIN_PX_PER_MM};

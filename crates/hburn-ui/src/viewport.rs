@@ -43,6 +43,8 @@ pub struct Viewport {
     pub last_vertex_count: usize,
     /// Reused across frames so steady-state rendering does not allocate.
     batch: LineBatch,
+    /// Adjusted image pixels, recomputed only when adjustments change.
+    images: crate::image_cache::ImageCache,
 }
 
 impl Default for Viewport {
@@ -56,6 +58,7 @@ impl Default for Viewport {
             cursor_world: None,
             last_vertex_count: 0,
             batch: LineBatch::new(),
+            images: crate::image_cache::ImageCache::new(),
         }
     }
 }
@@ -141,11 +144,21 @@ impl Viewport {
 
         self.last_vertex_count = self.batch.len();
 
+        // Images are only shown while editing. In preview the canvas is a
+        // report of the toolpath, and the picture underneath would obscure the
+        // scan lines that report is made of.
+        let images = if state.toolpath.is_some() {
+            Vec::new()
+        } else {
+            self.images.draws(state.doc)
+        };
+
         let uniform = self.camera.uniform(viewport_px);
         ui.painter().add(egui_wgpu::Callback::new_paint_callback(
             rect,
             CanvasCallback {
                 batch: self.batch.clone(),
+                images,
                 uniform,
             },
         ));
@@ -336,6 +349,7 @@ impl Viewport {
 /// the frame's `&mut self` borrow and must be `Send + Sync + 'static`.
 struct CanvasCallback {
     batch: LineBatch,
+    images: Vec<hburn_render::ImageDraw>,
     uniform: CameraUniform,
 }
 
@@ -348,6 +362,9 @@ impl CallbackTrait for CanvasCallback {
         _encoder: &mut wgpu::CommandEncoder,
         resources: &mut egui_wgpu::CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
+        if let Some(renderer) = resources.get_mut::<hburn_render::ImageRenderer>() {
+            renderer.prepare(device, queue, &self.images, self.uniform);
+        }
         if let Some(renderer) = resources.get_mut::<SceneRenderer>() {
             renderer.prepare(device, queue, &self.batch, self.uniform);
         } else {
@@ -383,6 +400,11 @@ impl CallbackTrait for CanvasCallback {
         }
         pass.set_scissor_rect(left, top, width, height);
 
+        // Images first: the bed grid, cut outlines and selection handles all
+        // need to read on top of the picture, not under it.
+        if let Some(images) = resources.get::<hburn_render::ImageRenderer>() {
+            images.paint(pass);
+        }
         renderer.paint(pass);
     }
 }

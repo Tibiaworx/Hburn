@@ -12,6 +12,7 @@
 pub mod app;
 pub mod console;
 pub mod device_worker;
+pub mod image_cache;
 pub mod job;
 pub mod layers;
 pub mod tool;

@@ -1479,11 +1479,13 @@ dependencies = [
  "hburn-geom",
  "hburn-import",
  "hburn-post",
+ "hburn-raster",
  "hburn-render",
  "hburn-toolpath",
  "log",
  "rfd",
  "serde",
+ "slotmap",
  "wgpu",
 ]
 

@@ -84,11 +84,17 @@ impl HburnApp {
             render_state.target_format,
             MSAA_SAMPLES,
         );
-        render_state
-            .renderer
-            .write()
-            .callback_resources
-            .insert(renderer);
+        let images = hburn_render::ImageRenderer::new(
+            &render_state.device,
+            render_state.target_format,
+            MSAA_SAMPLES,
+        );
+
+        {
+            let mut egui_renderer = render_state.renderer.write();
+            egui_renderer.callback_resources.insert(renderer);
+            egui_renderer.callback_resources.insert(images);
+        }
 
         let mut dock = DockState::new(vec![Tab::Canvas]);
         let [_, right] = dock.main_surface_mut().split_right(
