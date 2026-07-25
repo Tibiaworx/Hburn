@@ -471,6 +471,31 @@ impl Document {
         b.x0 < 0.0 || b.y0 < 0.0 || b.x1 > self.meta.bed_width || b.y1 > self.meta.bed_height
     }
 
+    /// Lowest cut layer that holds no shapes.
+    ///
+    /// Where newly drawn work should go. Dropping it on top of imported artwork
+    /// means one set of cut settings for the whole job, and settings live on the
+    /// layer — so a square added to an engraved face would be engraved with it,
+    /// which is never what was wanted.
+    ///
+    /// Falls back to the last cut layer when every one is occupied: at that
+    /// point the user is managing layers deliberately and a wrong guess is
+    /// cheaper than refusing to draw.
+    #[must_use]
+    pub fn first_free_layer(&self) -> u8 {
+        let mut used = [false; crate::TOTAL_LAYERS];
+        for (_, shape) in self.iter() {
+            if let Some(slot) = used.get_mut(usize::from(shape.layer)) {
+                *slot = true;
+            }
+        }
+        // Cut layers only; the tool layers are never output, so defaulting new
+        // work onto one would silently exclude it from the job.
+        (0..crate::CUT_LAYER_COUNT)
+            .find(|i| !used[*i])
+            .map_or(crate::CUT_LAYER_COUNT as u8 - 1, |i| i as u8)
+    }
+
     /// Re-shape every text run against the fonts installed here.
     ///
     /// Must be called after loading a project: the outline cache is not saved,
@@ -582,6 +607,49 @@ mod tests {
         let b = shape.bounds().expect("has bounds");
         assert!((b.x0 - 100.0).abs() < 1e-9);
         assert!((b.y0 - 50.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_new_document_draws_on_the_first_layer() {
+        assert_eq!(Document::new().first_free_layer(), 0);
+    }
+
+    #[test]
+    fn drawing_moves_past_whatever_is_occupied() {
+        // The case this exists for: import artwork, then draw. The new shape
+        // must not inherit the imported layer's cut settings.
+        let mut doc = Document::new();
+        doc.add(Shape::path(square(0.0, 0.0, 10.0)));
+        assert_eq!(doc.first_free_layer(), 1);
+
+        doc.add(Shape::path(square(20.0, 0.0, 10.0)).with_layer(1));
+        assert_eq!(doc.first_free_layer(), 2);
+    }
+
+    #[test]
+    fn a_gap_is_reused_before_a_fresh_layer() {
+        // Layers are a scarce, numbered resource; skipping a free one strands
+        // it and pushes the job toward the 30-layer ceiling for no reason.
+        let mut doc = Document::new();
+        doc.add(Shape::path(square(0.0, 0.0, 10.0)).with_layer(0));
+        doc.add(Shape::path(square(20.0, 0.0, 10.0)).with_layer(2));
+        assert_eq!(doc.first_free_layer(), 1);
+    }
+
+    #[test]
+    fn tool_layers_are_never_offered() {
+        // T1 and T2 are never sent to the machine, so defaulting new work onto
+        // one would silently drop it from the job.
+        let mut doc = Document::new();
+        for i in 0..crate::CUT_LAYER_COUNT {
+            let index = u8::try_from(i).expect("fits");
+            doc.add(Shape::path(square(0.0, 0.0, 1.0)).with_layer(index));
+        }
+        let chosen = doc.first_free_layer();
+        assert!(
+            usize::from(chosen) < crate::CUT_LAYER_COUNT,
+            "chose tool layer {chosen}"
+        );
     }
 
     #[test]

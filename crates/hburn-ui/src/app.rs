@@ -71,6 +71,12 @@ pub struct HburnApp {
     tool: SelectTool,
     shape_tool: crate::shape_tool::ShapeTool,
     text_tool: crate::text_tool::TextTool,
+    /// Layer new shapes and text are created on.
+    ///
+    /// One value shared by both creation tools rather than one each: "which
+    /// layer am I drawing on" is a property of the moment, not of the tool, and
+    /// two copies would disagree the first time someone switched between them.
+    current_layer: u8,
     /// System fonts, loaded once on the first frame.
     ///
     /// Measured at ~50ms for 316 families, which is lost against wgpu adapter
@@ -150,6 +156,7 @@ impl HburnApp {
             tool: SelectTool::new(),
             shape_tool: crate::shape_tool::ShapeTool::new(crate::shape_tool::ShapeKind::Rectangle),
             text_tool: crate::text_tool::TextTool::new(),
+            current_layer: 0,
             fonts: std::sync::OnceLock::new(),
             // A library that fails to load is reported when the panel is first
             // used rather than here, where there is no console to report into
@@ -344,6 +351,10 @@ impl HburnApp {
         self.job.invalidate();
         self.job.progress = None;
         self.needs_fit = true;
+        // Past whatever arrived with the document. Cut settings live on the
+        // layer, so drawing onto the imported artwork's layer would engrave a
+        // new square at the face's settings — which is never the intent.
+        self.current_layer = self.doc.first_free_layer();
     }
 
     fn open_project(&mut self) {
@@ -747,13 +758,27 @@ impl HburnApp {
                 }
 
                 ui.label("Layer");
-                let layer = if self.active_tool == ToolId::Text {
-                    &mut self.text_tool.layer
-                } else {
-                    &mut self.shape_tool.layer
-                };
-                ui.add(egui::DragValue::new(layer).range(0..=31))
-                    .on_hover_text("Cut layer new shapes are created on");
+                ui.add(
+                    egui::DragValue::new(&mut self.current_layer)
+                        .range(0..=u64::try_from(hburn_doc::CUT_LAYER_COUNT - 1).unwrap_or(29)),
+                )
+                .on_hover_text(
+                    "Cut layer new shapes are created on. Advanced past the \
+                     artwork on import, so drawing does not inherit its speed \
+                     and power.",
+                );
+                if let Some(layer) = self.doc.layer(self.current_layer) {
+                    let count = self
+                        .doc
+                        .iter()
+                        .filter(|(_, s)| s.layer == self.current_layer)
+                        .count();
+                    ui.weak(if count == 0 {
+                        format!("{} · empty", layer.settings.mode.label())
+                    } else {
+                        format!("{} · {count} on it", layer.settings.mode.label())
+                    });
+                }
             });
         });
     }
@@ -935,6 +960,11 @@ impl eframe::App for HburnApp {
         // Keep the canvas bed in step with the machine profile.
         self.viewport.bed =
             hburn_geom::Rect::new(0.0, 0.0, self.doc.meta.bed_width, self.doc.meta.bed_height);
+
+        // Both creation tools read their layer from one place, synced here so
+        // neither can drift from what the toolbar shows.
+        self.shape_tool.layer = self.current_layer;
+        self.text_tool.layer = self.current_layer;
 
         let style = egui_dock::Style::from_egui(ui.style().as_ref());
         let mut actions = Vec::new();
