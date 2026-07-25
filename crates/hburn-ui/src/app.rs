@@ -50,6 +50,8 @@ const PX_PER_MM_AT_100_PERCENT: f64 = 96.0 / 25.4;
 pub struct HburnApp {
     dock: DockState<Tab>,
     doc: Document,
+    /// Which file the document belongs to, and whether it has unsaved work.
+    project: crate::project::Project,
     history: History,
     selection: Selection,
     tool: SelectTool,
@@ -65,6 +67,11 @@ pub struct HburnApp {
     svg_options: SvgOptions,
     raster_options: hburn_import::RasterOptions,
     needs_fit: bool,
+    /// Last title handed to the windowing system, to avoid re-sending it.
+    shown_title: String,
+    /// Set once the user has agreed to quit, so the re-issued close request is
+    /// not intercepted a second time and the window can never be trapped.
+    closing: bool,
 }
 
 impl HburnApp {
@@ -112,6 +119,7 @@ impl HburnApp {
         Self {
             dock,
             doc: Document::new(),
+            project: crate::project::Project::new(),
             history: History::new(),
             selection: Selection::new(),
             tool: SelectTool::new(),
@@ -132,6 +140,8 @@ impl HburnApp {
             svg_options: SvgOptions::default(),
             raster_options: hburn_import::RasterOptions::default(),
             needs_fit: true,
+            shown_title: String::new(),
+            closing: false,
         }
     }
 
@@ -157,13 +167,175 @@ impl HburnApp {
 
     /// Load a file given on the command line, or dropped onto the window.
     ///
-    /// Also what makes "Open with Hburn" work from the file manager.
+    /// Also what makes "Open with Hburn" work from the file manager, which is
+    /// why the project extension is dispatched here rather than only in the
+    /// menu: double-clicking a `.hburn` file has to open it, not try to import
+    /// it as artwork.
     pub fn open_path(&mut self, path: &std::path::Path) {
-        self.import_path(path);
+        if crate::project::is_project_path(path) {
+            self.open_project_path(path);
+        } else {
+            self.import_path(path);
+        }
+    }
+
+    /// Ask before throwing away unsaved work.
+    ///
+    /// Returns whether to go ahead. Save is offered rather than only
+    /// yes/no, because "you have unsaved changes, discard them?" with no way to
+    /// keep them is a dialog that only ever loses work.
+    fn confirm_discard(&mut self, what: &str) -> bool {
+        if !self.project.needs_confirmation() {
+            return true;
+        }
+        match rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Warning)
+            .set_title("Unsaved changes")
+            .set_description(format!(
+                "{what} will discard unsaved changes to {}.",
+                self.project
+                    .path()
+                    .map_or_else(|| "this document".to_string(), |p| p.display().to_string())
+            ))
+            .set_buttons(rfd::MessageButtons::YesNoCancel)
+            .show()
+        {
+            // Yes = save first, and only continue if the save actually happened;
+            // cancelling the file dialog must not then discard the work.
+            rfd::MessageDialogResult::Yes => self.save_project(),
+            rfd::MessageDialogResult::No => true,
+            _ => false,
+        }
+    }
+
+    /// Start over with an empty document.
+    fn new_document(&mut self) {
+        if !self.confirm_discard("Starting a new document") {
+            return;
+        }
+        // Keep the machine profile: the bed does not change because the artwork
+        // did.
+        let meta = self.doc.meta.clone();
+        self.doc = Document::new();
+        self.doc.meta = meta;
+        self.reset_derived_state();
+        self.project.reset();
+    }
+
+    /// Everything that describes the old document and would be wrong for a new
+    /// one.
+    fn reset_derived_state(&mut self) {
+        self.history.clear();
+        self.selection.clear();
+        self.job.invalidate();
+        self.job.progress = None;
+        self.needs_fit = true;
+    }
+
+    fn open_project(&mut self) {
+        if !self.confirm_discard("Opening another document") {
+            return;
+        }
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Hburn project", &[crate::project::EXTENSION])
+            .pick_file()
+        else {
+            return;
+        };
+        self.open_project_path(&path);
+    }
+
+    fn open_project_path(&mut self, path: &std::path::Path) {
+        match crate::project::open(path) {
+            Ok(doc) => {
+                self.doc = doc;
+                self.reset_derived_state();
+                self.project.mark_opened(path.to_path_buf());
+                log::info!("opened {}", path.display());
+            }
+            Err(e) => {
+                log::error!("open failed: {e}");
+                self.console.push_notice_error(format!("open failed: {e}"));
+            }
+        }
+    }
+
+    /// Save to the current path, asking for one if there is none.
+    ///
+    /// Returns whether the document is now safely on disk — the callers that
+    /// are about to discard it need to know.
+    fn save_project(&mut self) -> bool {
+        let Some(path) = self.project.path().map(std::path::Path::to_path_buf) else {
+            return self.save_project_as();
+        };
+        self.write_project(&path)
+    }
+
+    fn save_project_as(&mut self) -> bool {
+        let dialog =
+            rfd::FileDialog::new().add_filter("Hburn project", &[crate::project::EXTENSION]);
+        let dialog = match self.project.path() {
+            Some(p) => dialog.set_file_name(p.file_name().unwrap_or_default().to_string_lossy()),
+            None => dialog.set_file_name(format!("untitled.{}", crate::project::EXTENSION)),
+        };
+        let Some(path) = dialog.save_file() else {
+            return false;
+        };
+        self.write_project(&crate::project::with_extension(&path))
+    }
+
+    fn write_project(&mut self, path: &std::path::Path) -> bool {
+        match crate::project::save(&self.doc, path) {
+            Ok(()) => {
+                self.project.mark_saved(path.to_path_buf());
+                log::info!("saved {}", path.display());
+                true
+            }
+            Err(e) => {
+                log::error!("save failed: {e}");
+                self.console.push_notice_error(format!("save failed: {e}"));
+                false
+            }
+        }
+    }
+
+    /// Keep the window title in step with the file and its dirty state.
+    ///
+    /// Only sent when it changes: the command goes to the windowing system, and
+    /// re-setting the same title every frame is wasted work.
+    fn sync_title(&mut self, ctx: &egui::Context) {
+        let title = self.project.title();
+        if self.shown_title != title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.shown_title = title;
+        }
+    }
+
+    /// Intercept the window's close button so unsaved work gets a prompt.
+    ///
+    /// Without this the whole confirm-on-discard flow is bypassed by the one
+    /// gesture people actually use to quit.
+    fn handle_close_request(&mut self, ctx: &egui::Context) {
+        if !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        if self.closing || !self.project.needs_confirmation() {
+            return;
+        }
+        // Take back the close while the dialog is up, then re-issue it if the
+        // user is happy to lose the work.
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        if self.confirm_discard("Quitting") {
+            self.closing = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
     }
 
     /// Load an SVG, replacing the current document.
     fn import_svg(&mut self) {
+        if !self.confirm_discard("Importing") {
+            return;
+        }
         let Some(path) = rfd::FileDialog::new()
             .add_filter("SVG", &["svg"])
             .pick_file()
@@ -181,10 +353,11 @@ impl HburnApp {
                 doc.meta = self.doc.meta.clone();
                 self.doc = doc;
                 // History describes edits to the document that just went away.
-                self.history.clear();
-                self.job.invalidate();
-                self.job.progress = None;
-                self.needs_fit = true;
+                self.reset_derived_state();
+                // Imported artwork is worth saving but has nowhere to go: the
+                // SVG is not a project file, so Save must ask for a name rather
+                // than overwrite whatever was open before.
+                self.project.imported();
                 log::info!("imported {}", path.display());
 
                 if self.doc.exceeds_bed() {
@@ -283,6 +456,7 @@ impl HburnApp {
     /// none: the preview would show a job that is not the one that would run.
     fn after_edit(&mut self) {
         self.job.invalidate();
+        self.project.touch();
     }
 
     /// Keyboard shortcuts that apply regardless of which panel has focus.
@@ -315,12 +489,60 @@ impl HburnApp {
         if redo {
             self.redo();
         }
+
+        // Ctrl+S is the gesture people use instead of reading the File menu; a
+        // save feature without it is a save feature nobody uses.
+        let (save, save_as, open, new) = ctx.input_mut(|i| {
+            let mut shortcut =
+                |modifiers, key| i.consume_shortcut(&egui::KeyboardShortcut::new(modifiers, key));
+            (
+                shortcut(egui::Modifiers::COMMAND, egui::Key::S),
+                shortcut(
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                    egui::Key::S,
+                ),
+                shortcut(egui::Modifiers::COMMAND, egui::Key::O),
+                shortcut(egui::Modifiers::COMMAND, egui::Key::N),
+            )
+        });
+
+        // Save As is checked first: its shortcut includes Save's modifiers, and
+        // egui matches modifiers exactly, but relying on that ordering-free is
+        // one refactor away from Ctrl+Shift+S silently saving in place.
+        if save_as {
+            self.save_project_as();
+        } else if save {
+            self.save_project();
+        }
+        if open {
+            self.open_project();
+        }
+        if new {
+            self.new_document();
+        }
     }
 
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
         egui::Panel::top("hburn-menu").show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("File", |ui| {
+                    if ui.button("New").clicked() {
+                        ui.close();
+                        self.new_document();
+                    }
+                    if ui.button("Open…").clicked() {
+                        ui.close();
+                        self.open_project();
+                    }
+                    if ui.button("Save").clicked() {
+                        ui.close();
+                        self.save_project();
+                    }
+                    if ui.button("Save As…").clicked() {
+                        ui.close();
+                        self.save_project_as();
+                    }
+                    ui.separator();
                     if ui.button("Import SVG…").clicked() {
                         ui.close();
                         self.import_svg();
@@ -388,16 +610,22 @@ impl HburnApp {
                 });
                 ui.menu_button("Machine", |ui| {
                     ui.label("Bed size");
-                    ui.add(
+                    // The bed lives in the document, so changing it is unsaved
+                    // work like any other edit. Not undoable, though: it
+                    // describes the machine rather than the artwork.
+                    let width = ui.add(
                         egui::DragValue::new(&mut self.doc.meta.bed_width)
                             .range(10.0..=2000.0)
                             .prefix("W "),
                     );
-                    ui.add(
+                    let height = ui.add(
                         egui::DragValue::new(&mut self.doc.meta.bed_height)
                             .range(10.0..=2000.0)
                             .prefix("H "),
                     );
+                    if width.changed() || height.changed() {
+                        self.project.touch();
+                    }
                     ui.separator();
                     ui.label("Max power value ($30)").on_hover_text(
                         "Must match the machine's $30 setting. A mismatch is the \
@@ -459,6 +687,8 @@ impl eframe::App for HburnApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         crate::glyphs::check_once(ui.ctx());
+        self.sync_title(ui.ctx());
+        self.handle_close_request(ui.ctx());
         self.menu_bar(ui);
         self.status_bar(ui);
 
@@ -470,6 +700,7 @@ impl eframe::App for HburnApp {
         let mut actions = Vec::new();
         let mut viewer = Viewer {
             doc: &mut self.doc,
+            project: &mut self.project,
             selection: &mut self.selection,
             tool: &mut self.tool,
             snap: &mut self.snap,
@@ -502,6 +733,7 @@ impl eframe::App for HburnApp {
 /// Borrows the app's state for the duration of one `DockArea` pass.
 struct Viewer<'a> {
     doc: &'a mut Document,
+    project: &'a mut crate::project::Project,
     selection: &'a mut Selection,
     tool: &'a mut SelectTool,
     snap: &'a mut crate::snap::SnapSettings,
@@ -579,6 +811,7 @@ impl egui_dock::TabViewer for Viewer<'_> {
                 // worse than showing none.
                 if self.layers.ui(ui, self.doc) {
                     self.job.invalidate();
+                    self.project.touch();
                 }
             }
 

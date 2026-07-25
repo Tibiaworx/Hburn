@@ -24,4 +24,5 @@ egui_dock.workspace = true
 wgpu.workspace = true
 crossbeam-channel.workspace = true
 serde.workspace = true
+thiserror.workspace = true
 log.workspace = true

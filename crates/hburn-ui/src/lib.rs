@@ -16,6 +16,7 @@ pub mod glyphs;
 pub mod image_cache;
 pub mod job;
 pub mod layers;
+pub mod project;
 pub mod snap;
 pub mod tool;
 pub mod transform_panel;
