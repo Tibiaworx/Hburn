@@ -62,6 +62,19 @@ is not enough. Confirm with `groups`.
 process driving a device that can start a fire is running as root, with its
 settings written to root's home where the next normal launch will not find them.
 
+**`sg dialout` and `newgrp` do not work either**, and they fail in a way that
+does not look like a permissions problem: serial starts working and *file
+dialogs stop*. Both are setuid binaries, and exec'ing one clears the kernel's
+dumpable flag. The desktop portal identifies its caller by reading
+`/proc/<pid>/root`, which then returns `EPERM`, so every Open and Save is
+refused with `AccessDenied` — an error that says nothing about how the program
+was launched. Log out and back in instead. If the machine is needed before
+that, an ACL grants the port without touching how the process starts:
+
+```bash
+sudo setfacl -m u:$USER:rw /dev/ttyUSB0   # until the device is replugged
+```
+
 GRBL boards enumerate as `/dev/ttyUSB*` (CH340, FTDI) or `/dev/ttyACM*` (native
 USB, e.g. an Arduino Uno clone). The console lists USB adapters first, so the
 machine is usually already selected when the panel opens. Legacy `/dev/ttyS*`

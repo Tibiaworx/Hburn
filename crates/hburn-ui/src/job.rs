@@ -149,6 +149,14 @@ pub struct JobPanel {
     pub show_travels: bool,
     /// Preview scrubber position, `0.0..=1.0`.
     pub scrub: f32,
+    /// How the outline-tracing frame runs.
+    pub frame: hburn_post::FrameOptions,
+    /// Whether the frame fires the laser.
+    ///
+    /// Held apart from `frame.power` so unticking it does not lose the power
+    /// the user dialled in, and — more to the point — so the checkbox reads as
+    /// a deliberate arming step rather than a value that happens to be nonzero.
+    pub frame_fires: bool,
 }
 
 impl Default for JobPanel {
@@ -163,6 +171,8 @@ impl Default for JobPanel {
             show_preview: false,
             show_travels: true,
             scrub: 1.0,
+            frame: hburn_post::FrameOptions::default(),
+            frame_fires: false,
         }
     }
 }
@@ -358,10 +368,119 @@ impl JobPanel {
         dirty |= self.origin_controls(ui);
 
         ui.separator();
+        self.frame_controls(ui, device, status, connected);
+
+        ui.separator();
         self.controls(ui, device, status, connected);
         self.progress_bar(ui);
 
         dirty
+    }
+
+    /// Trace the job's outline so material can be lined up under it.
+    fn frame_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        device: &DeviceHandle,
+        status: Option<&MachineStatus>,
+        connected: bool,
+    ) {
+        let machine = status.map_or(MachineState::Disconnected, |s| s.state);
+        let ready =
+            connected && self.toolpath.is_some() && !self.is_running() && machine.can_start_job();
+
+        ui.horizontal_wrapped(|ui| {
+            let button = ui
+                .add_enabled(ready, egui::Button::new("⬚  Frame"))
+                .on_disabled_hover_text(if !connected {
+                    "Not connected"
+                } else if self.toolpath.is_none() {
+                    "Generate a toolpath first"
+                } else if self.is_running() {
+                    "A job is running"
+                } else {
+                    "Machine is not idle"
+                })
+                .on_hover_text(
+                    "Trace the outline of the job so the material can be lined \
+                     up. Runs as a travel move with the laser off unless Fire \
+                     is ticked.",
+                );
+
+            ui.selectable_value(
+                &mut self.frame.shape,
+                hburn_post::FrameShape::BoundingBox,
+                "Box",
+            )
+            .on_hover_text("The rectangle enclosing the job. Best for squaring up stock.");
+            ui.selectable_value(&mut self.frame.shape, hburn_post::FrameShape::Hull, "Hull")
+                .on_hover_text(
+                    "The tightest outline around the artwork. Wastes less on an \
+                     offcut than the bounding box.",
+                );
+
+            ui.add(
+                egui::DragValue::new(&mut self.frame.repeats)
+                    .range(1..=20)
+                    .prefix("×"),
+            )
+            .on_hover_text("Times round the outline.");
+
+            if button.clicked() {
+                self.send_frame(device, status);
+            }
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            // Arming is deliberate and not remembered anywhere: this resets to
+            // off every time the app starts, so firing is never inherited from
+            // a session the operator has forgotten about.
+            ui.checkbox(&mut self.frame_fires, "Fire while framing")
+                .on_hover_text(
+                    "For diodes with no pointer, so the outline is visible. Wear \
+                     eye protection: the beam is on while you are leaning over \
+                     the machine positioning material.",
+                );
+
+            if self.frame_fires {
+                let mut percent = self.frame.power.unwrap_or(0.005) * 100.0;
+                let ceiling = hburn_post::MAX_FRAME_POWER * 100.0;
+                ui.add(
+                    egui::DragValue::new(&mut percent)
+                        .range(0.1..=ceiling)
+                        .speed(0.05)
+                        .max_decimals(2)
+                        .suffix(" %"),
+                )
+                .on_hover_text(format!(
+                    "Framing power, capped at {ceiling}%. The cap is not \
+                     adjustable — a frame is a positioning aid, not a cut."
+                ));
+                self.frame.power = Some(percent / 100.0);
+            } else {
+                self.frame.power = None;
+            }
+        });
+    }
+
+    /// Build and send the frame program.
+    fn send_frame(&mut self, device: &DeviceHandle, status: Option<&MachineStatus>) {
+        let Some(toolpath) = &self.toolpath else {
+            return;
+        };
+
+        let mut options = self.frame.clone();
+        // Come back to where the head was, so framing does not become the job's
+        // new starting point on a machine running from its current position.
+        // Taken from the last status report because there is no portable G-code
+        // for "go back where you were".
+        options.return_to =
+            status.map(|s| hburn_geom::Point::new(s.work_position().x, s.work_position().y));
+
+        match hburn_post::frame_program(toolpath, &options, &self.profile) {
+            Ok(program) => device.send(DeviceCommand::RunJob(program)),
+            Err(e) => self.error = Some(format!("cannot frame: {e}")),
+        }
     }
 
     fn summary(&self, ui: &mut egui::Ui, toolpath: &Toolpath) {
@@ -469,6 +588,15 @@ impl JobPanel {
             .add_enabled(self.gcode.is_some(), egui::Button::new("Save G-code…"))
             .clicked()
             && let Some(gcode) = &self.gcode
+            // Checked before rfd is reached: without a portal or zenity, asking
+            // it for a dialog ends the process rather than returning an error.
+            && match crate::file_dialog::precheck() {
+                Ok(()) => true,
+                Err(problem) => {
+                    self.error = Some(problem);
+                    false
+                }
+            }
             && let Some(path) = rfd::FileDialog::new()
                 .add_filter("G-code", &["nc", "gcode", "txt"])
                 .set_file_name("hburn.nc")

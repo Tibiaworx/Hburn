@@ -21,6 +21,7 @@
 
 pub mod containment;
 pub mod flatten;
+pub mod hull;
 pub mod polyline;
 pub mod primitives;
 pub mod units;
@@ -32,6 +33,7 @@ pub use kurbo::{
 
 pub use containment::{ContainmentTree, NodeId};
 pub use flatten::{flatten_bezpath, flatten_bezpath_into};
+pub use hull::convex_hull;
 pub use polyline::{Polyline, distance_to_segment};
 pub use primitives::{
     MAX_POLYGON_SIDES, MIN_POLYGON_SIDES, ellipse_path, is_closed, rect_path, regular_polygon_path,

@@ -14,9 +14,13 @@
 //! Keeping all of it here is what lets the geometry above stay portable between
 //! machines, and what makes adding a firmware dialect a single-crate change.
 
+pub mod frame;
 pub mod grbl;
 pub mod origin;
 
+pub use frame::{
+    FrameError, FrameOptions, FrameShape, MAX_FRAME_POWER, frame_outline, frame_program,
+};
 pub use grbl::GrblPost;
 pub use origin::{JobOrigin, StartFrom, offset_for};
 

@@ -465,6 +465,68 @@ mod tests {
         doc
     }
 
+    /// Z values emitted, in order.
+    fn z_moves(toolpath: &Toolpath) -> Vec<f64> {
+        toolpath
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::ZMove { z } => Some(*z),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_layer_with_no_z_settings_emits_no_z_moves() {
+        // The common case is a machine with a fixed bed. Emitting a bare Z0
+        // would be harmless on paper and a crash into the work on a machine
+        // whose Z has never been homed.
+        let doc = doc_with(vec![square_path(0.0, 0.0, 10.0)]);
+        let toolpath = generate(&doc, &GenerateOptions::default()).expect("generates");
+        assert!(z_moves(&toolpath).is_empty());
+    }
+
+    #[test]
+    fn a_z_offset_reaches_the_toolpath() {
+        let mut doc = doc_with(vec![square_path(0.0, 0.0, 10.0)]);
+        doc.layer_mut(0).expect("layer 0").settings.z_offset = -3.5;
+
+        let toolpath = generate(&doc, &GenerateOptions::default()).expect("generates");
+        assert_eq!(z_moves(&toolpath), vec![-3.5]);
+    }
+
+    #[test]
+    fn z_steps_down_once_per_pass() {
+        // Cutting thick stock: each pass drops the focus further into the kerf.
+        let mut doc = doc_with(vec![square_path(0.0, 0.0, 10.0)]);
+        {
+            let s = &mut doc.layer_mut(0).expect("layer 0").settings;
+            s.passes = 3;
+            s.z_offset = -1.0;
+            s.z_step = -0.5;
+        }
+
+        let toolpath = generate(&doc, &GenerateOptions::default()).expect("generates");
+        assert_eq!(z_moves(&toolpath), vec![-1.0, -1.5, -2.0]);
+    }
+
+    #[test]
+    fn the_first_pass_sits_at_the_offset_not_one_step_past_it() {
+        // An off-by-one here starts every job one step deep before it has cut
+        // anything, which on thin stock goes straight through the work.
+        let mut doc = doc_with(vec![square_path(0.0, 0.0, 10.0)]);
+        {
+            let s = &mut doc.layer_mut(0).expect("layer 0").settings;
+            s.passes = 2;
+            s.z_offset = 0.0;
+            s.z_step = -2.0;
+        }
+
+        let toolpath = generate(&doc, &GenerateOptions::default()).expect("generates");
+        assert_eq!(z_moves(&toolpath)[0], 0.0, "first pass must be at Z0");
+    }
+
     #[test]
     fn refuses_to_generate_when_nothing_is_enabled() {
         let mut doc = Document::new();
