@@ -55,6 +55,11 @@ pub enum ToolAction {
     /// edit is applied, which happens after the tool has returned. The newly
     /// added shapes are the last in draw order, so the app resolves it there.
     SelectAdded(usize),
+    /// Open the trace dialog for this image.
+    ///
+    /// Not an [`Edit`]: the dialog is app state, and nothing changes in the
+    /// document until the user presses Add.
+    OpenTrace(hburn_doc::ShapeId),
 }
 
 /// Everything a tool needs to interpret an event.
@@ -237,7 +242,7 @@ const HANDLE_RADIUS_PX: f64 = 6.0;
 /// Deliberately more generous than the handle radius. A cut path is drawn one
 /// pixel wide, and asking someone to land on that exactly is unreasonable —
 /// especially while starting a drag, when the pointer is already in motion.
-const PICK_TOLERANCE_PX: f64 = 8.0;
+pub const PICK_TOLERANCE_PX: f64 = 8.0;
 
 /// How far above the selection the rotate handle floats, in screen pixels.
 pub const ROTATE_OFFSET_PX: f64 = 24.0;
@@ -600,6 +605,9 @@ impl Tool for SelectTool {
             // A press that never became a drag is a click.
             DragState::Pending { hit, .. } => {
                 ctx.selection.apply(hit, ctx.modifiers.select_mode());
+                // Clicking one member takes the whole group, so the move that
+                // usually follows carries all of it.
+                ctx.selection.expand_to_groups(ctx.doc);
                 vec![ToolAction::Repaint]
             }
 
@@ -614,6 +622,9 @@ impl Tool for SelectTool {
                         }
                     }
                 }
+                // A band that catches part of a group takes all of it: dragging
+                // half a group apart from the other half is never the intent.
+                ctx.selection.expand_to_groups(ctx.doc);
                 vec![ToolAction::EndGesture, ToolAction::Repaint]
             }
 
@@ -767,7 +778,8 @@ mod tests {
                     ToolAction::Edit(edit) => self.history.push(&mut self.doc, edit),
                     ToolAction::BeginGesture => self.history.begin_gesture(),
                     ToolAction::EndGesture => self.history.end_gesture(),
-                    ToolAction::SelectAdded(_) | ToolAction::Repaint => {}
+                    ToolAction::SelectAdded(_) | ToolAction::Repaint | ToolAction::OpenTrace(_) => {
+                    }
                 }
             }
         }

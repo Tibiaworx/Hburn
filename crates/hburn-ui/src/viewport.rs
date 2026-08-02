@@ -28,6 +28,11 @@ pub struct CanvasState<'a> {
     pub origin_marker: Option<Point>,
     /// System fonts, for tools that create text.
     pub fonts: &'a hburn_text::FontLibrary,
+    /// Geometry a dialog is proposing but has not committed.
+    ///
+    /// Drawn over the document so a setting can be judged against the artwork
+    /// it came from. Empty whenever no dialog is offering anything.
+    pub ghost: &'a [hburn_geom::BezPath],
 }
 
 /// Zoom sensitivity per unit of scroll delta.
@@ -122,11 +127,17 @@ impl Viewport {
         // Editing is disabled while previewing a generated job: the preview is
         // a report of what will run, and dragging it would only desynchronise
         // it from the document it came from.
-        let actions = if state.toolpath.is_some() {
+        let mut actions = if state.toolpath.is_some() {
             Vec::new()
         } else {
             self.handle_tool(ui, &response, rect, ppp, state)
         };
+
+        // Suppressed in preview for the same reason as editing: the menu's
+        // entries all change the document, which the preview no longer reflects.
+        if state.toolpath.is_none() {
+            self.context_menu(&response, state, &mut actions);
+        }
 
         // Rebuild geometry for this frame. Cheap because it is clipped to the
         // visible region.
@@ -165,6 +176,9 @@ impl Viewport {
                     self.camera.px_per_mm,
                     &self.theme,
                 );
+                // Over the document, under the selection furniture: the ghost
+                // is the thing being judged, and handles are just controls.
+                self.draw_ghost(state);
                 self.draw_selection(state);
             }
         }
@@ -198,6 +212,174 @@ impl Viewport {
         ));
 
         actions
+    }
+
+    /// The canvas context menu.
+    ///
+    /// Opened by a right *click*. Right *drag* still pans — egui distinguishes
+    /// the two, so the existing pan gesture is unaffected and only a press that
+    /// never moved opens the menu.
+    ///
+    /// Everything here is expressed as a [`ToolAction`], so the app routes it
+    /// through the history stack exactly like a drag. Nothing mutates the
+    /// document from inside the menu closure.
+    fn context_menu(
+        &mut self,
+        response: &egui::Response,
+        state: &mut CanvasState<'_>,
+        actions: &mut Vec<ToolAction>,
+    ) {
+        // Right-clicking a shape that is not selected selects it first,
+        // otherwise the menu silently acts on whatever was selected before —
+        // which is somewhere else on the canvas.
+        if response.secondary_clicked()
+            && let Some(world) = self.cursor_world
+        {
+            let tolerance = crate::tool::PICK_TOLERANCE_PX / self.camera.px_per_mm;
+            if let Some(hit) = state.doc.hit_test(world, tolerance)
+                && !state.selection.contains(hit)
+            {
+                state.selection.set(vec![hit]);
+                state.selection.expand_to_groups(state.doc);
+            }
+        }
+
+        response.context_menu(|ui| {
+            let ids: Vec<_> = state.selection.ids().to_vec();
+            let groups = state.selection.groups(state.doc);
+
+            if ids.is_empty() {
+                ui.label("Nothing selected");
+                ui.separator();
+                if ui.button("Move artwork to bed origin").clicked() {
+                    Self::push_move_to_origin_impl(state.doc, actions);
+                    ui.close();
+                }
+                return;
+            }
+
+            // Grouping needs at least two shapes; one shape "grouped" with
+            // nothing behaves identically to no group and just adds state.
+            let can_group = ids.len() > 1;
+            if ui
+                .add_enabled(can_group, egui::Button::new("Group"))
+                .on_hover_text("Select and move these together.")
+                .on_disabled_hover_text("Select two or more shapes to group them.")
+                .clicked()
+            {
+                actions.push(ToolAction::Edit(Box::new(hburn_doc::SetShapeGroup::group(
+                    ids.clone(),
+                    state.doc.next_group_id(),
+                ))));
+                ui.close();
+            }
+
+            if ui
+                .add_enabled(!groups.is_empty(), egui::Button::new("Ungroup"))
+                .on_disabled_hover_text("The selection is not grouped.")
+                .clicked()
+            {
+                actions.push(ToolAction::Edit(Box::new(
+                    hburn_doc::SetShapeGroup::ungroup(ids.clone()),
+                )));
+                ui.close();
+            }
+
+            ui.separator();
+
+            // Only for a single image: threshold and despeckle describe one
+            // picture, and one set of them across several would be wrong for
+            // most of them.
+            let image = match ids.as_slice() {
+                [only] if state.doc.get(*only).is_some_and(hburn_doc::Shape::is_image) => {
+                    Some(*only)
+                }
+                _ => None,
+            };
+            if ui
+                .add_enabled(
+                    image.is_some(),
+                    egui::Button::new("Trace image to outlines…"),
+                )
+                .on_disabled_hover_text("Select a single image to trace it.")
+                .clicked()
+                && let Some(id) = image
+            {
+                actions.push(ToolAction::OpenTrace(id));
+                ui.close();
+            }
+
+            ui.menu_button("Send to layer", |ui| {
+                // Only layers that already carry work, plus the first free one.
+                // Thirty rows would be a wall of numbers to scroll past.
+                let mut offered: Vec<u8> =
+                    state.doc.iter().map(|(_, s)| s.layer).collect::<Vec<_>>();
+                offered.push(state.doc.first_free_layer());
+                offered.sort_unstable();
+                offered.dedup();
+
+                for layer in offered {
+                    if ui.button(format!("Layer {layer:02}")).clicked() {
+                        actions.push(ToolAction::Edit(Box::new(hburn_doc::SetShapeLayer::new(
+                            ids.clone(),
+                            layer,
+                        ))));
+                        ui.close();
+                    }
+                }
+            });
+
+            if ui.button("Move artwork to bed origin").clicked() {
+                Self::push_move_to_origin_impl(state.doc, actions);
+                ui.close();
+            }
+
+            ui.separator();
+
+            if ui.button("Delete").clicked() {
+                actions.push(ToolAction::Edit(Box::new(hburn_doc::DeleteShapes::new(
+                    ids.clone(),
+                ))));
+                ui.close();
+            }
+        });
+    }
+
+    /// Shift every shape so the artwork's lower-left corner sits at X0 Y0.
+    ///
+    /// Whole document rather than the selection: it exists to get artwork out
+    /// of negative coordinates, which is where a soft-limit alarm mid-cut comes
+    /// from, and moving only part of it would just break the arrangement.
+    fn push_move_to_origin_impl(doc: &Document, actions: &mut Vec<ToolAction>) {
+        let Some(bounds) = doc.bounds() else {
+            return;
+        };
+        let (dx, dy) = (-bounds.x0, -bounds.y0);
+        if dx.abs() < 1e-6 && dy.abs() < 1e-6 {
+            return;
+        }
+        let ids: Vec<_> = doc.iter().map(|(id, _)| id).collect();
+        if ids.is_empty() {
+            return;
+        }
+        actions.push(ToolAction::Edit(Box::new(
+            hburn_doc::TransformShapes::translate(ids, dx, dy),
+        )));
+    }
+
+    /// Draw geometry a dialog is proposing, before it exists in the document.
+    fn draw_ghost(&mut self, state: &CanvasState<'_>) {
+        if state.ghost.is_empty() {
+            return;
+        }
+        // Same tolerance as the document, so the preview is not smoother than
+        // what gets added — the point is to judge the real result.
+        let tolerance = hburn_geom::render_tolerance(self.camera.px_per_mm);
+        for path in state.ghost {
+            for poly in hburn_geom::flatten_bezpath(path, tolerance) {
+                self.batch.polyline(&poly, hburn_render::GHOST_COLOR);
+            }
+        }
     }
 
     /// Draw the selection box, handles and any rubber band.

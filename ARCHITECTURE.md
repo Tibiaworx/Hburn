@@ -45,8 +45,8 @@ that matter for a project this size:
 crates/
   hburn-geom       2D primitives, flattening, polylines, containment    ← done
   hburn-doc        document model, layers, cut settings, undo/redo      ← M1
-  hburn-import     SVG, DXF, raster, .lbrn import; bitmap tracing       ← M2
-  hburn-raster     image adjustment, dithering, scanline generation     ← M4
+  hburn-import     SVG and bitmap import, bitmap tracing               ← done; DXF/.lbrn ahead
+  hburn-raster     image adjustment, dithering, scanline generation     ← done
   hburn-toolpath   cut settings + geometry → toolpath IR                ← M3
   hburn-post       toolpath IR → G-code, per firmware dialect           ← M3
   hburn-device     transports, dialects, streaming state machine        ← done

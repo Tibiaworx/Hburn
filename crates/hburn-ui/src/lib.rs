@@ -10,6 +10,7 @@
 //! - [`app`] — the docked shell that owns and wires the above.
 
 pub mod app;
+pub mod confirm;
 pub mod console;
 pub mod device_worker;
 pub mod glyphs;
@@ -22,6 +23,7 @@ pub mod snap;
 pub mod text_tool;
 pub mod tool;
 pub mod tool_strip;
+pub mod trace_panel;
 pub mod transform_panel;
 pub mod viewport;
 

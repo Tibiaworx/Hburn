@@ -11,6 +11,7 @@ hburn-geom.workspace = true
 hburn-doc.workspace = true
 usvg.workspace = true
 image.workspace = true
+visioncortex.workspace = true
 hburn-raster.workspace = true
 thiserror.workspace = true
 log.workspace = true

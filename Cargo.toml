@@ -63,7 +63,12 @@ usvg = "0.47"
 resvg = "0.47"
 dxf = "0.6"
 image = "0.25"
-vtracer = "0.6"
+# The tracing engine underneath vtracer. Depending on `vtracer` itself would
+# drag in a second `image` (0.23, beside the 0.25 below) plus clap 2 and
+# ansi_term, both unmaintained — all of it for a CLI this links as a library.
+# visioncortex is the part that does the work and needs only bit-vec,
+# flo_curves and num-traits.
+visioncortex = "0.8"
 quick-xml = "0.41"
 cosmic-text = "0.19"
 # Pinned to what usvg 0.47 already pulls in, so text shaping does not link a

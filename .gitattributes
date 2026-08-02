@@ -9,3 +9,12 @@
 *.png     binary
 *.jpg     binary
 *.ico     binary
+# Test fixtures. `text=auto` would sniff these, and a fixture silently rewritten
+# on checkout stops being the bytes the decoder was meant to be given.
+*.webp    binary
+*.tga     binary
+*.qoi     binary
+*.bmp     binary
+*.gif     binary
+*.tif     binary
+*.tiff    binary

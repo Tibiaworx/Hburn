@@ -179,7 +179,7 @@ mod tests {
                     }
                     ToolAction::BeginGesture => self.history.begin_gesture(),
                     ToolAction::EndGesture => self.history.end_gesture(),
-                    ToolAction::Repaint => {}
+                    ToolAction::Repaint | ToolAction::OpenTrace(_) => {}
                 }
             }
         }

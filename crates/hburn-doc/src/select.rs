@@ -96,6 +96,43 @@ impl Selection {
         }
     }
 
+    /// Pull in every other member of any group already represented.
+    ///
+    /// This is what makes a group a group: clicking one member takes the whole
+    /// set, so a subsequent move or scale carries all of it. Applied after
+    /// [`Self::apply`] rather than inside it, because a rubber band and a click
+    /// both need it and neither has the document in hand at that point.
+    ///
+    /// Idempotent, so calling it every frame costs nothing but a scan.
+    pub fn expand_to_groups(&mut self, doc: &Document) {
+        let groups: std::collections::BTreeSet<crate::GroupId> = self
+            .ids
+            .iter()
+            .filter_map(|&id| doc.get(id)?.group)
+            .collect();
+        if groups.is_empty() {
+            return;
+        }
+        for (id, shape) in doc.iter() {
+            if shape.group.is_some_and(|g| groups.contains(&g)) {
+                self.add(id);
+            }
+        }
+    }
+
+    /// Group ids represented in the selection.
+    #[must_use]
+    pub fn groups(&self, doc: &Document) -> Vec<crate::GroupId> {
+        let mut seen: Vec<crate::GroupId> = self
+            .ids
+            .iter()
+            .filter_map(|&id| doc.get(id)?.group)
+            .collect();
+        seen.sort_unstable();
+        seen.dedup();
+        seen
+    }
+
     /// Drop ids that no longer exist.
     ///
     /// Undoing a deletion re-inserts shapes under *new* generational keys, so a
@@ -196,6 +233,100 @@ mod tests {
 
     fn square(x: f64, y: f64, size: f64) -> Shape {
         Shape::path(GRect::new(x, y, x + size, y + size).to_path(0.01))
+    }
+
+    /// Three squares, the first two grouped.
+    fn doc_with_a_group() -> (Document, crate::GroupId, [ShapeId; 3]) {
+        let mut doc = Document::new();
+        let a = doc.add(square(0.0, 0.0, 10.0));
+        let b = doc.add(square(20.0, 0.0, 10.0));
+        let loner = doc.add(square(40.0, 0.0, 10.0));
+
+        let group = doc.next_group_id();
+        for id in [a, b] {
+            doc.get_mut(id).expect("shape").group = Some(group);
+        }
+        (doc, group, [a, b, loner])
+    }
+
+    #[test]
+    fn selecting_one_member_takes_the_whole_group() {
+        // The entire point of a group: the move that follows must carry both.
+        let (doc, _, [a, b, _]) = doc_with_a_group();
+        let mut selection = Selection::new();
+        selection.set(vec![a]);
+        selection.expand_to_groups(&doc);
+
+        assert_eq!(selection.len(), 2);
+        assert!(selection.contains(a) && selection.contains(b));
+    }
+
+    #[test]
+    fn expanding_leaves_ungrouped_shapes_alone() {
+        let (doc, _, [_, _, loner]) = doc_with_a_group();
+        let mut selection = Selection::new();
+        selection.set(vec![loner]);
+        selection.expand_to_groups(&doc);
+
+        assert_eq!(selection.ids(), &[loner], "pulled in unrelated shapes");
+    }
+
+    #[test]
+    fn expanding_is_idempotent() {
+        // Called on every click, so a second pass must not duplicate ids.
+        let (doc, _, [a, _, _]) = doc_with_a_group();
+        let mut selection = Selection::new();
+        selection.set(vec![a]);
+        selection.expand_to_groups(&doc);
+        let once = selection.clone();
+        selection.expand_to_groups(&doc);
+
+        assert_eq!(selection, once);
+    }
+
+    #[test]
+    fn a_selection_spanning_two_groups_takes_both_whole() {
+        let (mut doc, first, [a, _, loner]) = doc_with_a_group();
+        let second = doc.next_group_id();
+        assert_ne!(first, second, "a fresh id must not collide");
+        doc.get_mut(loner).expect("shape").group = Some(second);
+        let extra = doc.add(square(60.0, 0.0, 10.0));
+        doc.get_mut(extra).expect("shape").group = Some(second);
+
+        let mut selection = Selection::new();
+        selection.set(vec![a, loner]);
+        selection.expand_to_groups(&doc);
+
+        assert_eq!(selection.len(), 4);
+    }
+
+    #[test]
+    fn groups_reports_what_is_represented() {
+        let (doc, group, [a, _, loner]) = doc_with_a_group();
+        let mut selection = Selection::new();
+
+        selection.set(vec![a]);
+        assert_eq!(selection.groups(&doc), vec![group]);
+
+        selection.set(vec![loner]);
+        assert!(
+            selection.groups(&doc).is_empty(),
+            "ungrouped shapes report no group"
+        );
+    }
+
+    #[test]
+    fn a_new_group_id_does_not_reuse_a_live_one() {
+        // Reusing the lowest free id would let a group restored by undo merge
+        // into an unrelated one that had taken its number in the meantime.
+        let (doc, group, _) = doc_with_a_group();
+        assert!(doc.next_group_id() > group);
+    }
+
+    #[test]
+    fn group_members_finds_everything_in_it() {
+        let (doc, group, [a, b, _]) = doc_with_a_group();
+        assert_eq!(doc.group_members(group), vec![a, b]);
     }
 
     #[test]
