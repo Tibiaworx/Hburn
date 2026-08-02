@@ -28,8 +28,8 @@ pub mod select;
 pub use select::{SelectMode, Selection};
 
 pub use edit::{
-    AddShapes, DeleteShapes, Edit, History, SetCutSettingsEdit, SetImageAdjustments, SetShapeLayer,
-    SetText, TransformShapes,
+    AddShapes, DeleteShapes, Edit, History, SetCutSettingsEdit, SetImageAdjustments, SetShapeGroup,
+    SetShapeLayer, SetText, TransformShapes,
 };
 
 /// Re-exported so callers get the text types without depending on the crate
@@ -37,7 +37,8 @@ pub use edit::{
 pub use hburn_text::{FontLibrary, TextSpec};
 
 pub use document::{
-    Document, DocumentMeta, Geometry, ImageAdjustments, ImageId, SCHEMA_VERSION, Shape, ShapeId,
+    Document, DocumentMeta, Geometry, GroupId, ImageAdjustments, ImageId, SCHEMA_VERSION, Shape,
+    ShapeId,
 };
 pub use image::ImageData;
 pub use layer::{

@@ -97,7 +97,29 @@ pub struct Shape {
     pub visible: bool,
     /// Locked shapes are drawn but cannot be selected or edited.
     pub locked: bool,
+    /// Which group this shape belongs to, if any.
+    ///
+    /// Groups are flat and stored per shape rather than as a tree of container
+    /// nodes. That is a deliberate limit: it gives the behaviour that matters —
+    /// clicking any member selects them all, and transforms already operate on
+    /// a selection, so moving and scaling a group needs no new code — without
+    /// the transform hierarchy a nested model would require. Nesting can be
+    /// added later without invalidating anything saved in the meantime.
+    ///
+    /// `serde(default)` so projects written before groups existed still load;
+    /// their shapes simply arrive ungrouped.
+    #[serde(default)]
+    pub group: Option<GroupId>,
 }
+
+/// Identifies a set of shapes that select and move together.
+///
+/// Only unique within one document. Allocated by [`Document::next_group_id`],
+/// which derives it from what is already in use rather than from a counter —
+/// a counter would be one more thing to serialize and to keep correct across
+/// undo, and grouping is rare enough that the scan costs nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct GroupId(pub u32);
 
 impl Shape {
     /// A path shape on layer 0 with an identity transform.
@@ -110,6 +132,7 @@ impl Shape {
             name: String::new(),
             visible: true,
             locked: false,
+            group: None,
         }
     }
 
@@ -145,6 +168,7 @@ impl Shape {
             name: String::new(),
             visible: true,
             locked: false,
+            group: None,
         }
     }
 
@@ -223,6 +247,7 @@ impl Shape {
             name: String::new(),
             visible: true,
             locked: false,
+            group: None,
         }
     }
 
@@ -494,6 +519,30 @@ impl Document {
         (0..crate::CUT_LAYER_COUNT)
             .find(|i| !used[*i])
             .map_or(crate::CUT_LAYER_COUNT as u8 - 1, |i| i as u8)
+    }
+
+    /// A group id not currently in use.
+    ///
+    /// One past the highest in the document, so it cannot collide with a group
+    /// that undo is about to restore — reusing the lowest free id would let a
+    /// resurrected group silently merge into an unrelated one.
+    #[must_use]
+    pub fn next_group_id(&self) -> GroupId {
+        let highest = self
+            .iter()
+            .filter_map(|(_, shape)| shape.group)
+            .map(|GroupId(n)| n)
+            .max();
+        GroupId(highest.map_or(0, |n| n.saturating_add(1)))
+    }
+
+    /// Every shape in `group`, in document order.
+    #[must_use]
+    pub fn group_members(&self, group: GroupId) -> Vec<ShapeId> {
+        self.iter()
+            .filter(|(_, shape)| shape.group == Some(group))
+            .map(|(id, _)| id)
+            .collect()
     }
 
     /// Re-shape every text run against the fonts installed here.
@@ -851,6 +900,72 @@ mod tests {
         let json = doc.to_json().expect("serializes");
         let back = Document::from_json(&json).expect("deserializes");
         assert_eq!(doc, back);
+    }
+
+    #[test]
+    fn groups_survive_a_save_and_reload() {
+        let mut doc = Document::new();
+        let a = doc.add(Shape::path(square(0.0, 0.0, 10.0)));
+        let b = doc.add(Shape::path(square(20.0, 0.0, 10.0)));
+        let group = doc.next_group_id();
+        for id in [a, b] {
+            doc.get_mut(id).expect("shape").group = Some(group);
+        }
+
+        let back = Document::from_json(&doc.to_json().expect("serializes")).expect("deserializes");
+        assert_eq!(doc, back);
+        assert_eq!(back.group_members(group).len(), 2);
+    }
+
+    #[test]
+    fn a_project_saved_before_groups_existed_still_opens() {
+        // `group` is `serde(default)`, so no schema bump was needed. If that
+        // attribute is ever dropped, every existing .hburn file stops loading —
+        // this is what catches it.
+        let mut doc = Document::new();
+        doc.add(Shape::path(square(10.0, 10.0, 50.0)).with_name("outline"));
+        let json = doc.to_json().expect("serializes");
+
+        // Strip the field the way a file written by the previous build would
+        // have it: absent entirely. Done structurally rather than by string
+        // replacement, which is at the mercy of how serde formats the output.
+        // Recursive so it does not depend on how the slot map nests its
+        // entries, which is an implementation detail of the storage rather
+        // than of the format.
+        fn strip_group(value: &mut serde_json::Value, removed: &mut usize) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    if map.remove("group").is_some() {
+                        *removed += 1;
+                    }
+                    for (_, child) in map.iter_mut() {
+                        strip_group(child, removed);
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    for item in items {
+                        strip_group(item, removed);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut value: serde_json::Value = serde_json::from_str(&json).expect("valid json");
+        let mut removed = 0;
+        strip_group(&mut value, &mut removed);
+        assert_eq!(
+            removed, 1,
+            "the field moved or was renamed; update this test"
+        );
+
+        let stripped = serde_json::to_string(&value).expect("re-serializes");
+        let back = Document::from_json(&stripped).expect("an older project must still open");
+        assert_eq!(back.len(), 1);
+        assert!(
+            back.iter().all(|(_, s)| s.group.is_none()),
+            "shapes from before groups existed arrive ungrouped"
+        );
     }
 
     #[test]

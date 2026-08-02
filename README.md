@@ -122,7 +122,9 @@ cargo run -p hburn-app -- drawing.svg
 
 **A first run, with no hardware:**
 
-1. **File ▸ Import SVG** — distinct stroke colours become distinct layers.
+1. **File ▸ Import artwork…** — an SVG, where distinct stroke colours become distinct
+   layers, or a bitmap: PNG, JPEG, WebP, BMP, GIF, TIFF, TGA, QOI, PNM. A file with the
+   wrong extension or none at all is identified by its contents rather than refused.
 2. **Cuts & Layers** — tick *Output* on the layers you want cut, and set speed and power.
    Nothing outputs until you opt it in, so an imported file can't reach the laser by accident.
 3. **Job ▸ Generate** — builds the toolpath and posts it to G-code. The canvas switches to
@@ -131,6 +133,19 @@ cargo run -p hburn-app -- drawing.svg
 5. **Job ▸ Run** — streams the program with live progress.
 
 **Save G-code…** writes the program out if you'd rather send it with something else.
+
+### Two ways to burn a bitmap
+
+They are different operations, not settings of one:
+
+- **Engrave** — set the image's layer to *Image* mode in **Cuts & Layers**. The head sweeps
+  the whole picture and modulates power per pixel, burning it into the surface.
+- **Trace** — select the image and choose **Edit ▸ Trace image to outlines…**. This finds
+  the boundary between ink and background and produces closed contours, which is what cuts
+  a shape *out*. Threshold is the setting worth tuning; the dialog reports how many
+  outlines each adjustment produces. The image is left in place, so you can retrace at a
+  different threshold without re-importing, and the outlines land on their own layer
+  because cutting and engraving want different speed and power.
 
 ```bash
 cargo test --workspace
@@ -166,8 +181,8 @@ hardware.
 |---|---|---|
 | `hburn-geom` | 2D primitives, flattening, polylines, containment analysis | ✅ |
 | `hburn-doc` | Document model, layers, cut settings | ✅ · undo/redo ahead |
-| `hburn-import` | SVG import with colour→layer mapping | ✅ · DXF, raster ahead |
-| `hburn-raster` | Image adjustment, dithering, scanline generation | ahead |
+| `hburn-import` | SVG and bitmap import, bitmap tracing | ✅ · DXF ahead |
+| `hburn-raster` | Image adjustment, dithering, scanline generation | ✅ |
 | `hburn-toolpath` | Cut settings + geometry → device-neutral toolpath IR | ✅ · Line mode |
 | `hburn-post` | Toolpath IR → G-code, per dialect | ✅ · GRBL |
 | `hburn-device` | Transports, dialects, character-counting streamer | ✅ · grblHAL/FluidNC ahead |
@@ -220,7 +235,7 @@ Fixed on day one, because they are expensive to change later:
 | **M3** | Cut settings, Line mode, toolpath IR, GRBL post, streaming, preview — **first usable release** |
 | **M4** | Fill / offset fill modes, image dithering, raster engraving, grblHAL + FluidNC |
 | **M5** | Cut optimization, kerf, tabs, test generators, macros, job estimation |
-| **M6** | Node editing, booleans, text, arrays, align, bitmap trace |
+| **M6** | Node editing, booleans, text, arrays, align — bitmap trace landed early |
 | **M7** | Art library, variable text, barcodes, rotary, print-and-cut, camera |
 
 ## Safety

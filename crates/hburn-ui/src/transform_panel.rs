@@ -614,7 +614,7 @@ mod tests {
                 ToolAction::Edit(edit) => history.push(doc, edit),
                 ToolAction::BeginGesture => history.begin_gesture(),
                 ToolAction::EndGesture => history.end_gesture(),
-                ToolAction::SelectAdded(_) | ToolAction::Repaint => {}
+                ToolAction::SelectAdded(_) | ToolAction::Repaint | ToolAction::OpenTrace(_) => {}
             }
         }
     }

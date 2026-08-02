@@ -1,6 +1,7 @@
 //! Application shell: docked layout, frame loop and event routing.
 
 use crate::MSAA_SAMPLES;
+use crate::confirm::{Choice, ConfirmPrompt, PendingAction};
 use crate::console::Console;
 use crate::device_worker::{DeviceEvent, DeviceHandle};
 use crate::job::JobPanel;
@@ -86,6 +87,9 @@ pub struct HburnApp {
     /// Saved cut settings, shared across every project.
     materials: hburn_doc::MaterialLibrary,
     snap: crate::snap::SnapSettings,
+    /// Gates the actions that would throw away unsaved work.
+    confirm: ConfirmPrompt,
+    trace: crate::trace_panel::TracePanel,
     transform: crate::transform_panel::TransformPanel,
     viewport: Viewport,
     layers: LayersPanel,
@@ -169,6 +173,8 @@ impl HburnApp {
                 })
                 .unwrap_or_default(),
             snap: crate::snap::SnapSettings::default(),
+            confirm: ConfirmPrompt::default(),
+            trace: crate::trace_panel::TracePanel::default(),
             transform: crate::transform_panel::TransformPanel::new(),
             viewport: Viewport::default(),
             layers: LayersPanel::default(),
@@ -300,50 +306,119 @@ impl HburnApp {
         }
     }
 
-    /// Ask before throwing away unsaved work.
+    /// Gate an action behind a confirmation if there is unsaved work.
     ///
-    /// Returns whether to go ahead. Save is offered rather than only
-    /// yes/no, because "you have unsaved changes, discard them?" with no way to
-    /// keep them is a dialog that only ever loses work.
-    fn confirm_discard(&mut self, what: &str) -> bool {
-        if !self.project.needs_confirmation() {
-            return true;
+    /// Returns `true` when the caller may proceed immediately. Otherwise the
+    /// action is parked in [`Self::pending`] and the modal asks; whichever
+    /// button the user presses runs or drops it from [`Self::confirm_dialog`].
+    ///
+    /// This used to call `rfd::MessageDialog` and act on the answer inline,
+    /// which was simpler to read and had one fatal property: on Linux rfd
+    /// implements message dialogs by shelling out to `zenity`, with no desktop
+    /// portal fallback — the portal has no message-dialog interface to fall
+    /// back *to*. On a machine without zenity every call returned
+    /// `MessageDialogResult::Cancel`, which is indistinguishable from the user
+    /// declining. New, Open and Import silently did nothing, and closing the
+    /// window cancelled its own close request forever, leaving no way out but
+    /// killing the process.
+    ///
+    /// Asking in-process removes the external dependency, so the question can
+    /// always be put. It also lets the buttons say what they do, which rfd only
+    /// allows behind a non-default feature.
+    fn confirm_first(&mut self, action: PendingAction) -> bool {
+        let dirty = self.project.needs_confirmation();
+        self.confirm.gate(action, dirty)
+    }
+
+    /// The unsaved-changes modal, and the action it gates.
+    fn confirm_dialog(&mut self, ctx: &egui::Context) {
+        let Some(action) = self.confirm.pending() else {
+            return;
+        };
+
+        let document = self
+            .project
+            .path()
+            .map_or_else(|| "This document".to_string(), |p| p.display().to_string());
+
+        let mut choice = None;
+        egui::Modal::new(egui::Id::new("hburn-confirm-discard")).show(ctx, |ui| {
+            ui.set_max_width(420.0);
+            ui.heading("Save before continuing?");
+            ui.add_space(4.0);
+            ui.label(format!("{document} has unsaved changes."));
+            ui.add_space(2.0);
+            ui.weak(action.describe());
+            ui.add_space(10.0);
+
+            ui.horizontal(|ui| {
+                // Labelled with what they do. The old rfd dialog could only
+                // offer Yes/No/Cancel, where "Yes" to "discard your changes?"
+                // reads as "yes, discard" but actually meant "save first".
+                if ui.button("Save").clicked() {
+                    choice = Some(Choice::Save);
+                }
+                if ui.button("Discard").clicked() {
+                    choice = Some(Choice::Discard);
+                }
+                if ui.button("Cancel").clicked() {
+                    choice = Some(Choice::Cancel);
+                }
+            });
+        });
+
+        // Escape is the conventional way out of a modal, and one that ignores
+        // it is the same trap in a smaller form.
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            choice = Some(Choice::Cancel);
         }
-        // Every button spelled out, because the labels cannot be. rfd only
-        // supports custom button text behind a non-default feature, so the
-        // choices arrive as Yes/No/Cancel — and "Yes" to "this will discard
-        // your changes" reads as "yes, go ahead and discard" when it actually
-        // means "save first". Choosing it then opened a Save As dialog filtered
-        // to .hburn, which looked like Import refusing to show anything else.
-        match rfd::MessageDialog::new()
-            .set_level(rfd::MessageLevel::Warning)
-            .set_title("Save before continuing?")
-            .set_description(format!(
-                "{} has unsaved changes.\n\n\
-                 Yes — save it first, then continue.\n\
-                 No — discard the changes and continue.\n\
-                 Cancel — go back, changing nothing.\n\n\
-                 ({what})",
-                self.project
-                    .path()
-                    .map_or_else(|| "This document".to_string(), |p| p.display().to_string())
-            ))
-            .set_buttons(rfd::MessageButtons::YesNoCancel)
-            .show()
-        {
-            // Yes = save first, and only continue if the save actually happened;
-            // cancelling the file dialog must not then discard the work.
-            rfd::MessageDialogResult::Yes => self.save_project(),
-            rfd::MessageDialogResult::No => true,
-            _ => false,
+
+        let Some(choice) = choice else {
+            return;
+        };
+
+        // Moved out so the save closure can borrow the rest of `self`. Saving
+        // has to happen inside `resolve` rather than before it, because
+        // `save_project` may open a Save As dialog and only Save should.
+        let mut prompt = std::mem::take(&mut self.confirm);
+        let outcome = prompt.resolve(choice, || self.save_project());
+        self.confirm = prompt;
+
+        if let Some(action) = outcome {
+            self.run_pending(ctx, action);
         }
     }
 
-    /// Start over with an empty document.
-    fn new_document(&mut self) {
-        if !self.confirm_discard("Starting a new document") {
-            return;
+    /// Carry out an action the user has now confirmed.
+    ///
+    /// Each arm calls the *ungated* half of its action. Calling the gated half
+    /// would re-enter [`Self::confirm_first`], find the document still dirty,
+    /// and park the same action again — the dialog would reappear forever.
+    fn run_pending(&mut self, ctx: &egui::Context, action: PendingAction) {
+        match action {
+            PendingAction::New => self.reset_document(),
+            PendingAction::Open => self.pick_and_open_project(),
+            PendingAction::Import => self.pick_and_import_artwork(),
+            PendingAction::OpenDropped => {
+                if let Some(path) = self.confirm.take_dropped() {
+                    self.open_path(&path);
+                }
+            }
+            PendingAction::Quit => {
+                self.closing = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
         }
+    }
+
+    /// Start over with an empty document, asking first if there is work to lose.
+    fn new_document(&mut self) {
+        if self.confirm_first(PendingAction::New) {
+            self.reset_document();
+        }
+    }
+
+    fn reset_document(&mut self) {
         // Keep the machine profile: the bed does not change because the artwork
         // did.
         let meta = self.doc.meta.clone();
@@ -368,9 +443,12 @@ impl HburnApp {
     }
 
     fn open_project(&mut self) {
-        if !self.confirm_discard("Opening another document") {
-            return;
+        if self.confirm_first(PendingAction::Open) {
+            self.pick_and_open_project();
         }
+    }
+
+    fn pick_and_open_project(&mut self) {
         let Some(path) = rfd::FileDialog::new()
             .add_filter("Hburn project", &[crate::project::EXTENSION])
             .pick_file()
@@ -470,13 +548,10 @@ impl HburnApp {
         if self.closing || !self.project.needs_confirmation() {
             return;
         }
-        // Take back the close while the dialog is up, then re-issue it if the
-        // user is happy to lose the work.
+        // Take back the close while the dialog is up. `confirm_dialog` re-issues
+        // it once the user has answered.
         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        if self.confirm_discard("Quitting") {
-            self.closing = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        }
+        self.confirm_first(PendingAction::Quit);
     }
 
     /// Load artwork, replacing the current document.
@@ -485,19 +560,21 @@ impl HburnApp {
     /// already dispatches on extension, and a menu that offered SVG but not PNG
     /// implied the raster pipeline did not exist.
     fn import_artwork(&mut self) {
-        if !self.confirm_discard("Importing") {
-            return;
+        if self.confirm_first(PendingAction::Import) {
+            self.pick_and_import_artwork();
         }
+    }
+
+    fn pick_and_import_artwork(&mut self) {
         let Some(path) = rfd::FileDialog::new()
             .add_filter("Artwork", hburn_import::SUPPORTED_EXTENSIONS)
             .add_filter("Vector", &["svg"])
-            .add_filter(
-                "Images",
-                &["png", "jpg", "jpeg", "bmp", "gif", "webp", "tif", "tiff"],
-            )
-            // An escape hatch. The importer dispatches on extension and will
-            // say so if it cannot read the file, which is a better failure than
-            // a dialog that will not show the file at all.
+            // Listed from the importer rather than repeated here, so the filter
+            // cannot fall behind what can actually be read.
+            .add_filter("Images", hburn_import::RASTER_EXTENSIONS)
+            // An escape hatch, and it does more than show the file: the importer
+            // falls back to identifying the contents, so a renamed or
+            // extensionless image picked here still opens.
             .add_filter("All files", &["*"])
             .pick_file()
         else {
@@ -526,10 +603,14 @@ impl HburnApp {
         let Some(path) = dropped.into_iter().next() else {
             return;
         };
-        if !self.confirm_discard("Opening a dropped file") {
-            return;
+        // Parked alongside the pending action: the drop event is gone by the
+        // time the user answers, so the path has to outlive this frame.
+        self.confirm.hold_dropped(path);
+        if self.confirm_first(PendingAction::OpenDropped)
+            && let Some(path) = self.confirm.take_dropped()
+        {
+            self.open_path(&path);
         }
-        self.open_path(&path);
     }
 
     fn import_path(&mut self, path: &std::path::Path) {
@@ -630,6 +711,7 @@ impl HburnApp {
                 ToolAction::BeginGesture => self.history.begin_gesture(),
                 ToolAction::EndGesture => self.history.end_gesture(),
                 ToolAction::Repaint => {}
+                ToolAction::OpenTrace(id) => self.trace.open(id, &self.doc),
             }
         }
 
@@ -856,8 +938,10 @@ impl HburnApp {
                     if ui
                         .button("Import artwork…")
                         .on_hover_text(
-                            "SVG, or an image to engrave: PNG, JPEG, BMP, GIF, \
-                             WebP, TIFF. Dropping a file on the window works too.",
+                            "SVG, or a bitmap: PNG, JPEG, WebP, BMP, GIF, TIFF, \
+                             TGA, QOI, PNM. Dropping a file on the window works \
+                             too. A bitmap can be engraved by setting its layer \
+                             to Image mode, or traced into outlines from Edit.",
                         )
                         .clicked()
                     {
@@ -912,6 +996,30 @@ impl HburnApp {
                         && let Some((dx, dy)) = offset
                     {
                         self.move_all(dx, dy);
+                        ui.close();
+                    }
+
+                    ui.separator();
+
+                    // Enabled only for a single image: tracing several at once
+                    // would need one threshold per image, and one shared slider
+                    // would be wrong for all of them.
+                    let image = self.selected_image();
+                    let response = ui
+                        .add_enabled(
+                            image.is_some(),
+                            egui::Button::new("Trace image to outlines…"),
+                        )
+                        .on_hover_text(
+                            "Find the edges in a bitmap and produce outlines to cut. \
+                             Engraving an image instead is a layer mode, set in \
+                             Cuts & Layers.",
+                        )
+                        .on_disabled_hover_text("Select a single image on the canvas to trace it.");
+                    if response.clicked()
+                        && let Some(id) = image
+                    {
+                        self.trace.open(id, &self.doc);
                         ui.close();
                     }
                 });
@@ -991,6 +1099,37 @@ impl HburnApp {
             });
         });
     }
+
+    /// The selected shape, if it is exactly one image.
+    ///
+    /// Tracing needs a single subject: threshold and despeckle are properties
+    /// of one picture, and applying one set of them across a mixed selection
+    /// would be wrong for most of it.
+    fn selected_image(&self) -> Option<hburn_doc::ShapeId> {
+        let [id] = self.selection.ids() else {
+            return None;
+        };
+        self.doc.get(*id).filter(|s| s.is_image()).map(|_| *id)
+    }
+
+    /// Run the trace dialog and add whatever it produced.
+    fn trace_dialog(&mut self, ctx: &egui::Context) {
+        if !self.trace.is_open() {
+            return;
+        }
+        if let crate::trace_panel::TraceAction::Apply(shapes) = self.trace.show(ctx, &self.doc) {
+            if shapes.is_empty() {
+                return;
+            }
+            let count = shapes.len();
+            // One edit for the whole trace. A detailed image yields hundreds of
+            // contours, and undoing them one at a time would not be usable.
+            self.history
+                .push(&mut self.doc, Box::new(hburn_doc::AddShapes::new(shapes)));
+            self.project.touch();
+            log::info!("traced {count} outlines");
+        }
+    }
 }
 
 impl eframe::App for HburnApp {
@@ -1060,6 +1199,8 @@ impl eframe::App for HburnApp {
             status: self.status.as_ref(),
             needs_fit: &mut self.needs_fit,
             actions: &mut actions,
+            // Borrowed from the panel, which the dock pass does not touch.
+            ghost: self.trace.ghost(),
         };
 
         DockArea::new(&mut self.dock)
@@ -1076,6 +1217,13 @@ impl eframe::App for HburnApp {
         if !material_actions.is_empty() {
             self.apply_material_actions(material_actions);
         }
+
+        // After the dock pass: these read the document, which `Viewer` borrows
+        // mutably above. The confirmation goes last so it draws over everything
+        // — it is modal, and a trace dialog on top of it would be reachable
+        // while the app is meant to be blocked.
+        self.trace_dialog(&ctx);
+        self.confirm_dialog(&ctx);
     }
 }
 
@@ -1105,6 +1253,8 @@ struct Viewer<'a> {
     /// The tool cannot touch history directly from in here: `Viewer` borrows
     /// the document mutably, and applying an edit needs both at once.
     actions: &'a mut Vec<ToolAction>,
+    /// Geometry an open dialog is proposing, drawn over the document.
+    ghost: &'a [hburn_geom::BezPath],
 }
 
 impl egui_dock::TabViewer for Viewer<'_> {
@@ -1147,6 +1297,7 @@ impl egui_dock::TabViewer for Viewer<'_> {
                     snap: self.snap,
                     origin_marker: self.job.origin_marker(),
                     fonts: self.fonts,
+                    ghost: self.ghost,
                 };
                 self.actions.extend(self.viewport.ui(ui, &mut state));
             }

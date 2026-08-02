@@ -334,6 +334,13 @@ pub fn build_band(batch: &mut LineBatch, rect: Rect) {
 /// something the shape has latched onto, not part of the selection itself.
 pub const GUIDE_COLOR: [f32; 4] = [1.00, 0.35, 0.75, 0.80];
 
+/// Geometry a dialog is proposing but has not added to the document.
+///
+/// Amber rather than the selection blue, because this is not selected and not
+/// yet real — mistaking a proposal for something already in the document is
+/// how a trace gets added twice.
+pub const GHOST_COLOR: [f32; 4] = [1.00, 0.70, 0.20, 0.90];
+
 /// Draw the alignment guides for a drag that has latched onto a target.
 ///
 /// Without these a snap is indistinguishable from a jerky mouse — the user

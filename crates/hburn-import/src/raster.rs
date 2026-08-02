@@ -5,6 +5,43 @@ use hburn_doc::{Document, ImageData};
 use hburn_geom::Rect;
 use hburn_raster::GrayImage;
 
+/// Decode image bytes, using the file name only as a fallback hint.
+///
+/// Content is tried first, because extensions lie: files get renamed, and a
+/// `.png` that is really a JPEG is common enough that refusing it would be
+/// unhelpful when the decoder can read it perfectly well.
+///
+/// The extension is still needed as a second attempt. Targa carries no magic
+/// number at all — there is nothing at the start of the file to recognise — so
+/// sniffing cannot identify it and the name is the only clue available.
+fn decode(bytes: &[u8], name: &str) -> Result<image::DynamicImage, ImportError> {
+    if let Ok(format) = image::guess_format(bytes)
+        && let Ok(decoded) = image::load_from_memory_with_format(bytes, format)
+    {
+        return Ok(decoded);
+    }
+
+    let extension = std::path::Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    if let Some(format) = image::ImageFormat::from_extension(&extension) {
+        return image::load_from_memory_with_format(bytes, format)
+            .map_err(|e| ImportError::Image(e.to_string()));
+    }
+
+    // Neither route worked. Report the content-based error rather than
+    // "unknown extension": the file is what it is regardless of its name.
+    Err(ImportError::Image(
+        image::load_from_memory(bytes).err().map_or_else(
+            || "unrecognised image format".to_string(),
+            |e| e.to_string(),
+        ),
+    ))
+}
+
 /// How to place an incoming image on the bed.
 #[derive(Debug, Clone)]
 pub struct RasterOptions {
@@ -45,7 +82,7 @@ pub fn add_image_to_document(
     name: &str,
     options: &RasterOptions,
 ) -> Result<hburn_doc::ShapeId, ImportError> {
-    let decoded = image::load_from_memory(bytes).map_err(|e| ImportError::Image(e.to_string()))?;
+    let decoded = decode(bytes, name)?;
 
     // Colour carries nothing a laser can use, and greyscale is a third of the
     // memory — worth converting once at the door rather than at every use.

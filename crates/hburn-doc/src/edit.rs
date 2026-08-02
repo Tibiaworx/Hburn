@@ -450,6 +450,73 @@ impl Edit for SetShapeLayer {
     }
 }
 
+/// Put shapes into a group, or take them out of one.
+///
+/// Both directions are the same edit because they are the same change — a
+/// group id being set or cleared. Two edit types would duplicate the revert
+/// logic and give undo two labels for one concept.
+#[derive(Debug)]
+pub struct SetShapeGroup {
+    ids: Vec<ShapeId>,
+    new_group: Option<crate::GroupId>,
+    previous: Vec<Option<crate::GroupId>>,
+}
+
+impl SetShapeGroup {
+    /// Gather `ids` into `group`.
+    #[must_use]
+    pub fn group(ids: Vec<ShapeId>, group: crate::GroupId) -> Self {
+        Self {
+            ids,
+            new_group: Some(group),
+            previous: Vec::new(),
+        }
+    }
+
+    /// Release `ids` from whatever group they were in.
+    #[must_use]
+    pub fn ungroup(ids: Vec<ShapeId>) -> Self {
+        Self {
+            ids,
+            new_group: None,
+            previous: Vec::new(),
+        }
+    }
+}
+
+impl Edit for SetShapeGroup {
+    fn apply(&mut self, doc: &mut Document) {
+        // Captured per apply rather than at construction: redo runs this again
+        // after other edits may have moved shapes between groups.
+        self.previous = self
+            .ids
+            .iter()
+            .map(|id| doc.get(*id).and_then(|s| s.group))
+            .collect();
+        for &id in &self.ids {
+            if let Some(shape) = doc.get_mut(id) {
+                shape.group = self.new_group;
+            }
+        }
+    }
+
+    fn revert(&mut self, doc: &mut Document) {
+        for (&id, &group) in self.ids.iter().zip(&self.previous) {
+            if let Some(shape) = doc.get_mut(id) {
+                shape.group = group;
+            }
+        }
+    }
+
+    fn label(&self) -> String {
+        if self.new_group.is_some() {
+            "Group".to_string()
+        } else {
+            "Ungroup".to_string()
+        }
+    }
+}
+
 /// Replace a layer's cut settings.
 #[derive(Debug)]
 pub struct SetCutSettingsEdit {
@@ -567,6 +634,83 @@ mod tests {
     fn origin(doc: &Document, id: ShapeId) -> (f64, f64) {
         let b = doc.get(id).expect("shape").bounds().expect("bounds");
         (b.x0, b.y0)
+    }
+
+    /// Two squares, ungrouped.
+    fn two_squares() -> (Document, ShapeId, ShapeId) {
+        let mut doc = Document::new();
+        let a = doc.add(Shape::path(Rect::new(0.0, 0.0, 10.0, 10.0).to_path(0.01)));
+        let b = doc.add(Shape::path(Rect::new(20.0, 0.0, 30.0, 10.0).to_path(0.01)));
+        (doc, a, b)
+    }
+
+    fn group_of(doc: &Document, id: ShapeId) -> Option<crate::GroupId> {
+        doc.get(id).expect("shape").group
+    }
+
+    #[test]
+    fn grouping_applies_and_undoes() {
+        let (mut doc, a, b) = two_squares();
+        let mut history = History::new();
+        let group = doc.next_group_id();
+
+        history.push(&mut doc, Box::new(SetShapeGroup::group(vec![a, b], group)));
+        assert_eq!(group_of(&doc, a), Some(group));
+        assert_eq!(group_of(&doc, b), Some(group));
+
+        assert!(history.undo(&mut doc));
+        assert_eq!(group_of(&doc, a), None, "undo left the group behind");
+        assert_eq!(group_of(&doc, b), None);
+
+        assert!(history.redo(&mut doc));
+        assert_eq!(group_of(&doc, a), Some(group));
+    }
+
+    #[test]
+    fn ungrouping_restores_the_previous_group_on_undo() {
+        // Undoing an Ungroup has to put the shapes back in the group they were
+        // in, not merely leave them ungrouped.
+        let (mut doc, a, b) = two_squares();
+        let mut history = History::new();
+        let group = doc.next_group_id();
+        history.push(&mut doc, Box::new(SetShapeGroup::group(vec![a, b], group)));
+
+        history.push(&mut doc, Box::new(SetShapeGroup::ungroup(vec![a, b])));
+        assert_eq!(group_of(&doc, a), None);
+
+        assert!(history.undo(&mut doc));
+        assert_eq!(group_of(&doc, a), Some(group), "the group was not restored");
+        assert_eq!(group_of(&doc, b), Some(group));
+    }
+
+    #[test]
+    fn regrouping_remembers_which_group_each_shape_left() {
+        // A shape moved from one group to another must go back to its original
+        // on undo — not to whichever group the other shapes came from.
+        let (mut doc, a, b) = two_squares();
+        let mut history = History::new();
+
+        let first = doc.next_group_id();
+        history.push(&mut doc, Box::new(SetShapeGroup::group(vec![a], first)));
+        let second = doc.next_group_id();
+        assert_ne!(first, second);
+
+        history.push(&mut doc, Box::new(SetShapeGroup::group(vec![a, b], second)));
+        assert!(history.undo(&mut doc));
+
+        assert_eq!(
+            group_of(&doc, a),
+            Some(first),
+            "a came from the first group"
+        );
+        assert_eq!(group_of(&doc, b), None, "b was never grouped");
+    }
+
+    #[test]
+    fn the_undo_label_says_which_direction() {
+        let group = crate::GroupId(0);
+        assert_eq!(SetShapeGroup::group(vec![], group).label(), "Group");
+        assert_eq!(SetShapeGroup::ungroup(vec![]).label(), "Ungroup");
     }
 
     #[test]
