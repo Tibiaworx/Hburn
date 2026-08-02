@@ -449,6 +449,10 @@ impl HburnApp {
     }
 
     fn pick_and_open_project(&mut self) {
+        if let Err(problem) = crate::file_dialog::precheck() {
+            self.console.push_notice_error(problem);
+            return;
+        }
         let Some(path) = rfd::FileDialog::new()
             .add_filter("Hburn project", &[crate::project::EXTENSION])
             .pick_file()
@@ -498,6 +502,10 @@ impl HburnApp {
     }
 
     fn save_project_as(&mut self) -> bool {
+        if let Err(problem) = crate::file_dialog::precheck() {
+            self.console.push_notice_error(problem);
+            return false;
+        }
         let dialog =
             rfd::FileDialog::new().add_filter("Hburn project", &[crate::project::EXTENSION]);
         let dialog = match self.project.path() {
@@ -566,6 +574,10 @@ impl HburnApp {
     }
 
     fn pick_and_import_artwork(&mut self) {
+        if let Err(problem) = crate::file_dialog::precheck() {
+            self.console.push_notice_error(problem);
+            return;
+        }
         let Some(path) = rfd::FileDialog::new()
             .add_filter("Artwork", hburn_import::SUPPORTED_EXTENSIONS)
             .add_filter("Vector", &["svg"])
@@ -1061,6 +1073,19 @@ impl HburnApp {
                         egui::DragValue::new(&mut self.job.profile.max_spindle_value)
                             .range(1.0..=100_000.0),
                     );
+
+                    ui.separator();
+
+                    // This gates every Z word the post-processor emits. Off, a
+                    // layer's Z offset and per-pass step are computed and then
+                    // silently dropped — which reads as the settings not
+                    // working rather than as the axis being disabled.
+                    ui.checkbox(&mut self.job.profile.has_z_axis, "Z axis fitted")
+                        .on_hover_text(
+                            "Enable if the machine has a motorised Z. Off, the \
+                             per-layer Z offset and step in Cuts & Layers are \
+                             ignored and no Z words are sent.",
+                        );
                 });
                 ui.menu_button("Help", |ui| {
                     ui.label("Hburn — laser design and control");
@@ -1170,6 +1195,9 @@ impl eframe::App for HburnApp {
         // to label presets from another machine, so a clone per frame of a
         // short string is not worth restructuring for.
         let machine_name = self.job.profile.name.clone();
+        // Copied out for the same reason as the name: `job` is borrowed
+        // mutably by the struct below.
+        let has_z_axis = self.job.profile.has_z_axis;
         let mut viewer = Viewer {
             doc: &mut self.doc,
             project: &mut self.project,
@@ -1187,6 +1215,7 @@ impl eframe::App for HburnApp {
             fonts,
             materials: &self.materials,
             machine_name: &machine_name,
+            has_z_axis,
             material_actions: &mut material_actions,
             snap: &mut self.snap,
             transform: &mut self.transform,
@@ -1237,6 +1266,8 @@ struct Viewer<'a> {
     materials: &'a hburn_doc::MaterialLibrary,
     /// Device profile name, for warning about presets from another machine.
     machine_name: &'a str,
+    /// Whether the machine has a motorised Z, for the layer panel's Z rows.
+    has_z_axis: bool,
     material_actions: &'a mut Vec<crate::layers::MaterialAction>,
     snap: &'a mut crate::snap::SnapSettings,
     transform: &'a mut crate::transform_panel::TransformPanel,
@@ -1327,6 +1358,7 @@ impl egui_dock::TabViewer for Viewer<'_> {
                     self.doc,
                     self.materials,
                     self.machine_name,
+                    self.has_z_axis,
                     self.material_actions,
                 ) {
                     self.job.invalidate();
@@ -1344,7 +1376,9 @@ impl egui_dock::TabViewer for Viewer<'_> {
                 );
             }
 
-            Tab::Console => self.console.ui(ui, self.device, self.status),
+            Tab::Console => self
+                .console
+                .ui(ui, self.device, self.status, self.has_z_axis),
         }
     }
 

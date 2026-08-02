@@ -31,6 +31,15 @@ const BAUD_RATES: [u32; 5] = [9600, 57600, 115_200, 230_400, 250_000];
 /// Jog step sizes in millimetres.
 const JOG_STEPS: [f64; 4] = [0.1, 1.0, 10.0, 100.0];
 
+/// Longest the test beam may stay on without the button being held, in seconds.
+///
+/// A backstop, not the primary control — the button is press-and-hold, so
+/// letting go stops it. This catches the case where the release is never seen:
+/// the window loses focus mid-press, the app is dragged to another workspace,
+/// or a frame is dropped at exactly the wrong moment. Without it a missed event
+/// leaves a stationary beam burning into the bed.
+const FIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub struct Console {
     lines: Vec<ConsoleLine>,
     input: String,
@@ -41,6 +50,25 @@ pub struct Console {
     baud: u32,
     jog_step: f64,
     jog_feed: f64,
+    /// Z jog distance, separate from X/Y.
+    ///
+    /// Focus is set in fractions of a millimetre while the gantry is moved in
+    /// tens, so one shared step would make Z either unusably coarse or the bed
+    /// unusably slow to cross.
+    jog_step_z: f64,
+    /// Z jog feed rate, mm/min.
+    jog_feed_z: f64,
+    /// Test-beam power, `0.0..=1.0`.
+    ///
+    /// Not persisted, deliberately. It resets to a barely-visible value every
+    /// launch so a session that dialled it up for a focus test cannot arm the
+    /// next one at that power without anybody choosing it again.
+    fire_power: f64,
+    /// When the test beam was turned on, if it is on.
+    ///
+    /// `Some` is the single source of truth for "the laser is emitting", so the
+    /// off command is sent exactly once and the timeout has something to measure.
+    firing_since: Option<std::time::Instant>,
     connected: bool,
     /// Set when new lines arrive, so the view only auto-scrolls then and the
     /// user can scroll back through history without being yanked to the bottom.
@@ -60,6 +88,10 @@ impl Default for Console {
             baud: 115_200,
             jog_step: 10.0,
             jog_feed: 3000.0,
+            jog_step_z: 0.5,
+            jog_feed_z: 300.0,
+            fire_power: 0.01,
+            firing_since: None,
             connected: false,
             scroll_to_bottom: false,
         }
@@ -107,6 +139,11 @@ impl Console {
             }
             DeviceEvent::Disconnected => {
                 self.connected = false;
+                // Forget the beam state rather than trying to turn it off: the
+                // transport is already gone, so an M5 would go nowhere. The
+                // controller stops emitting when the link drops, and leaving
+                // this set would make the button think it was still on.
+                self.firing_since = None;
                 self.push(LineKind::Notice, "disconnected");
             }
             DeviceEvent::Sent(line) => self.push(LineKind::Sent, format!("> {line}")),
@@ -162,12 +199,20 @@ impl Console {
     }
 
     /// Draw the panel.
-    pub fn ui(&mut self, ui: &mut egui::Ui, device: &DeviceHandle, status: Option<&MachineStatus>) {
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        device: &DeviceHandle,
+        status: Option<&MachineStatus>,
+        has_z_axis: bool,
+    ) {
         self.connection_bar(ui, device);
         ui.separator();
         self.status_readout(ui, status);
         ui.separator();
-        self.jog_controls(ui, device, status);
+        self.jog_controls(ui, device, status, has_z_axis);
+        ui.separator();
+        self.fire_controls(ui, device, status);
         ui.separator();
         self.scrollback(ui);
         self.command_entry(ui, device);
@@ -273,6 +318,7 @@ impl Console {
         ui: &mut egui::Ui,
         device: &DeviceHandle,
         status: Option<&MachineStatus>,
+        has_z_axis: bool,
     ) {
         let state = status.map_or(MachineState::Disconnected, |s| s.state);
         // Jogging into an alarm state is refused by the firmware anyway; greying
@@ -323,6 +369,49 @@ impl Console {
                     ui.label("");
                     ui.end_row();
                 });
+
+            // Only for machines that have the axis. Unlike the layer settings,
+            // which are saved either way and so are worth showing greyed, a jog
+            // button on a machine with no Z motor has nothing to say.
+            if has_z_axis {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Z");
+                    if ui
+                        .button("Z+")
+                        .on_hover_text("Raise the head — usually away from the work")
+                        .clicked()
+                    {
+                        self.jog_z(device, self.jog_step_z);
+                    }
+                    if ui
+                        .button("Z−")
+                        .on_hover_text("Lower the head — usually towards the work")
+                        .clicked()
+                    {
+                        self.jog_z(device, -self.jog_step_z);
+                    }
+                    ui.add(
+                        egui::DragValue::new(&mut self.jog_step_z)
+                            .range(0.01..=25.0)
+                            .speed(0.05)
+                            .max_decimals(3)
+                            .suffix(" mm"),
+                    )
+                    .on_hover_text("Z step. Focus is set in fractions of a millimetre.");
+                    ui.add(
+                        egui::DragValue::new(&mut self.jog_feed_z)
+                            .range(1.0..=5000.0)
+                            .speed(10.0)
+                            .suffix(" mm/min"),
+                    )
+                    .on_hover_text(
+                        "Z feed rate, kept separate from X/Y: a Z screw is geared \
+                         far lower than the gantry and will stall at a rate that \
+                         crosses the bed comfortably.",
+                    );
+                });
+            }
 
             ui.horizontal_wrapped(|ui| {
                 // The other half of "start from user origin": jog the head to
@@ -396,7 +485,139 @@ impl Console {
         });
     }
 
+    /// The test beam: hold to fire, release to stop.
+    ///
+    /// For checking that the tube or diode actually emits, and for judging spot
+    /// size when setting focus by eye.
+    ///
+    /// # Why `M3` here when framing uses `M4`
+    ///
+    /// `M4` scales power with feed rate, and a stationary head has no feed — so
+    /// an `M4` test beam produces nothing at all and looks like a dead laser.
+    /// A stationary beam has to be `M3` constant power. The property that makes
+    /// `M4` right for framing is exactly what makes it useless here.
+    fn fire_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        device: &DeviceHandle,
+        status: Option<&MachineStatus>,
+    ) {
+        let state = status.map_or(MachineState::Disconnected, |s| s.state);
+        let can_fire = self.connected && !state.needs_attention() && state.can_start_job();
+
+        ui.horizontal_wrapped(|ui| {
+            // The label must not change with the firing state. egui derives a
+            // widget's id from its text, so a button that relabels itself on
+            // press takes a *new* id mid-gesture, loses the pointer grab, and
+            // stops reporting as held — which for hold-to-fire means the beam
+            // latches on with no release ever arriving. State is shown by fill
+            // colour and the label beside it, neither of which touch the id.
+            let firing = self.firing_since.is_some();
+            let button = ui.add_enabled(
+                can_fire,
+                egui::Button::new(egui::RichText::new("☀  Hold to fire").strong().color(
+                    if firing {
+                        egui::Color32::WHITE
+                    } else {
+                        ui.visuals().widgets.inactive.fg_stroke.color
+                    },
+                ))
+                .fill(if firing {
+                    egui::Color32::from_rgb(168, 46, 46)
+                } else {
+                    ui.visuals().widgets.inactive.weak_bg_fill
+                }),
+            );
+
+            // Held, not toggled. A toggle can be left on by walking away; a
+            // button that stops when you let go cannot.
+            let held = button.is_pointer_button_down_on();
+            let expired = self
+                .firing_since
+                .is_some_and(|since| since.elapsed() > FIRE_TIMEOUT);
+
+            if held && can_fire && self.firing_since.is_none() {
+                self.start_firing(device);
+            } else if (!held || !can_fire || expired) && self.firing_since.is_some() {
+                self.stop_firing(device);
+                if expired {
+                    self.push(
+                        LineKind::Notice,
+                        "test beam stopped: held longer than the safety timeout",
+                    );
+                }
+            }
+
+            let mut percent = self.fire_power * 100.0;
+            if ui
+                .add(
+                    egui::DragValue::new(&mut percent)
+                        .range(0.1..=100.0)
+                        .speed(0.25)
+                        .max_decimals(2)
+                        .suffix(" %"),
+                )
+                .on_hover_text(
+                    "Test-beam power. Resets to 1% every launch so a value set \
+                     for one check is never inherited by the next session.",
+                )
+                .changed()
+            {
+                self.fire_power = percent / 100.0;
+                // Take effect on the next press rather than mid-beam: changing
+                // power under a held button is not something to do silently.
+            }
+
+            if self.firing_since.is_some() {
+                ui.colored_label(
+                    egui::Color32::from_rgb(240, 140, 100),
+                    "beam on — eye protection",
+                );
+            }
+        });
+
+        // Repaint while firing so the timeout is actually evaluated. egui is
+        // reactive and would otherwise sit idle with the beam on until some
+        // unrelated event happened to wake it.
+        if self.firing_since.is_some() {
+            ui.ctx().request_repaint();
+        }
+    }
+
+    fn start_firing(&mut self, device: &DeviceHandle) {
+        // S is scaled against the machine's $30 in the post-processor for jobs,
+        // but this is a raw command, so it goes out against the same default
+        // the Machine menu shows. 1000 is GRBL's stock $30.
+        let s = (self.fire_power.clamp(0.0, 1.0) * 1000.0).round();
+        device.send(DeviceCommand::Send(format!("M3 S{s}")));
+        // G1 with no movement is what actually turns the beam on in laser mode;
+        // M3 alone only sets the mode on some firmware builds.
+        device.send(DeviceCommand::Send("G1 F1".into()));
+        self.firing_since = Some(std::time::Instant::now());
+    }
+
+    fn stop_firing(&mut self, device: &DeviceHandle) {
+        device.send(DeviceCommand::Send("M5".into()));
+        device.send(DeviceCommand::Send("S0".into()));
+        self.firing_since = None;
+    }
+
     fn jog(&self, device: &DeviceHandle, dx: f64, dy: f64) {
+        self.jog_axes(device, dx, dy, 0.0);
+    }
+
+    /// Jog the Z axis, for setting focus by hand.
+    ///
+    /// Its own feed rate rather than the X/Y one: a Z screw is geared far lower
+    /// than the gantry, and a rate that is brisk across the bed will trip the
+    /// firmware's limit or stall the motor on Z.
+    fn jog_z(&self, device: &DeviceHandle, dz: f64) {
+        let mut cmd = format!("$J=G91 G21 Z{dz}");
+        cmd.push_str(&format!(" F{}", self.jog_feed_z));
+        device.send(DeviceCommand::Send(cmd));
+    }
+
+    fn jog_axes(&self, device: &DeviceHandle, dx: f64, dy: f64, dz: f64) {
         // $J= is a dedicated jog command: it runs outside the modal G-code
         // state, so jogging cannot silently leave the parser in G91 and corrupt
         // the next job.
@@ -406,6 +627,9 @@ impl Console {
         }
         if dy != 0.0 {
             cmd.push_str(&format!(" Y{dy}"));
+        }
+        if dz != 0.0 {
+            cmd.push_str(&format!(" Z{dz}"));
         }
         cmd.push_str(&format!(" F{}", self.jog_feed));
         device.send(DeviceCommand::Send(cmd));

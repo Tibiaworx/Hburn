@@ -40,6 +40,19 @@ pub enum MaterialAction {
     },
 }
 
+/// The machine and library context a layer row needs.
+///
+/// Bundled rather than passed as four more parameters: they travel together
+/// through every level of the panel and none of them is meaningful alone.
+struct RowContext<'a> {
+    materials: &'a hburn_doc::MaterialLibrary,
+    /// Device profile name, for warning about presets from another machine.
+    machine: &'a str,
+    /// Whether the machine has a motorised Z, so the Z rows can explain
+    /// themselves rather than silently doing nothing.
+    has_z_axis: bool,
+}
+
 impl LayersPanel {
     /// Draw the panel. Returns true if anything changed, so the caller knows to
     /// invalidate a previously generated toolpath.
@@ -49,6 +62,9 @@ impl LayersPanel {
         doc: &mut Document,
         materials: &hburn_doc::MaterialLibrary,
         machine: &str,
+        // Whether the machine has a motorised Z, so the Z rows can explain
+        // themselves rather than silently doing nothing.
+        has_z_axis: bool,
         actions: &mut Vec<MaterialAction>,
     ) -> bool {
         let mut changed = false;
@@ -73,8 +89,13 @@ impl LayersPanel {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                let context = RowContext {
+                    materials,
+                    machine,
+                    has_z_axis,
+                };
                 for index in used {
-                    changed |= self.layer_row(ui, doc, index, materials, machine, actions);
+                    changed |= self.layer_row(ui, doc, index, &context, actions);
                 }
             });
 
@@ -86,8 +107,7 @@ impl LayersPanel {
         ui: &mut egui::Ui,
         doc: &mut Document,
         index: u8,
-        materials: &hburn_doc::MaterialLibrary,
-        machine: &str,
+        context: &RowContext<'_>,
         actions: &mut Vec<MaterialAction>,
     ) -> bool {
         let mut changed = false;
@@ -188,8 +208,8 @@ impl LayersPanel {
         }
 
         if self.selected == Some(index) && !is_tool {
-            self.material_row(ui, doc, index, materials, machine, actions);
-            changed |= Self::settings_editor(ui, doc, index);
+            self.material_row(ui, doc, index, context.materials, context.machine, actions);
+            changed |= Self::settings_editor(ui, doc, index, context.has_z_axis);
             changed |= Self::image_editor(ui, doc, index);
         }
 
@@ -391,7 +411,7 @@ impl LayersPanel {
         changed
     }
 
-    fn settings_editor(ui: &mut egui::Ui, doc: &mut Document, index: u8) -> bool {
+    fn settings_editor(ui: &mut egui::Ui, doc: &mut Document, index: u8, has_z_axis: bool) -> bool {
         let Some(layer) = doc.layer_mut(index) else {
             return false;
         };
@@ -450,6 +470,56 @@ impl LayersPanel {
                 changed |= ui
                     .add(egui::DragValue::new(&mut s.passes).range(1..=100))
                     .changed();
+                ui.end_row();
+
+                // Greyed rather than hidden when there is no Z: the settings
+                // are real and saved either way, and hiding them would make a
+                // project that relies on them look like it lost data.
+                ui.label("Z offset");
+                ui.add_enabled_ui(has_z_axis, |ui| {
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut s.z_offset)
+                                .range(-100.0..=100.0)
+                                .speed(0.1)
+                                .max_decimals(3)
+                                .suffix(" mm"),
+                        )
+                        .on_hover_text(
+                            "Height this layer is cut at, relative to Z zero. Set \
+                             the focal point for the material's surface.",
+                        )
+                        .on_disabled_hover_text("Enable Machine ▸ Z axis fitted to use this.")
+                        .changed();
+                });
+                ui.end_row();
+
+                // Only meaningful with more than one pass, so it follows the
+                // pass count and disables with it rather than sitting there
+                // inviting a value that would do nothing.
+                let multi_pass = s.passes > 1;
+                ui.label("Z step per pass");
+                ui.add_enabled_ui(has_z_axis && multi_pass, |ui| {
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut s.z_step)
+                                .range(-10.0..=10.0)
+                                .speed(0.05)
+                                .max_decimals(3)
+                                .suffix(" mm"),
+                        )
+                        .on_hover_text(
+                            "Added to Z on every pass after the first, for cutting \
+                             thick stock by stepping the focus down into the kerf. \
+                             Negative moves the head down on most machines.",
+                        )
+                        .on_disabled_hover_text(if has_z_axis {
+                            "Only applies with more than one pass."
+                        } else {
+                            "Enable Machine ▸ Z axis fitted to use this."
+                        })
+                        .changed();
+                });
                 ui.end_row();
 
                 if s.mode.is_scanned() {

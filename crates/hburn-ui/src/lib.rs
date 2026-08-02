@@ -13,6 +13,7 @@ pub mod app;
 pub mod confirm;
 pub mod console;
 pub mod device_worker;
+pub mod file_dialog;
 pub mod glyphs;
 pub mod image_cache;
 pub mod job;

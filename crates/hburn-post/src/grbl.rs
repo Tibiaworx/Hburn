@@ -273,7 +273,7 @@ impl GrblPost {
 ///
 /// `X10` instead of `X10.000` saves four bytes per coordinate. Across a raster
 /// engrave that is a large fraction of the serial budget.
-fn format_number(value: f64, decimals: usize) -> String {
+pub(crate) fn format_number(value: f64, decimals: usize) -> String {
     if !value.is_finite() {
         return "0".to_string();
     }
@@ -312,6 +312,56 @@ mod tests {
             .filter(|l| !l.starts_with(';') && !l.is_empty())
             .map(str::to_string)
             .collect()
+    }
+
+    #[test]
+    fn z_moves_are_dropped_when_the_machine_has_no_z_axis() {
+        // Sending Z to a two-axis controller is either an error or a move of an
+        // axis that is not there.
+        let mut toolpath = Toolpath::new();
+        toolpath.ops.push(Op::ZMove { z: -3.0 });
+        toolpath.ops.push(cut(10.0, 0.0, 600.0, 0.5));
+
+        let out = GrblPost.post(&toolpath, &profile());
+        assert!(!out.contains('Z'), "Z reached a machine without one: {out}");
+    }
+
+    #[test]
+    fn z_moves_are_emitted_when_the_axis_is_fitted() {
+        // The gate that made every Z setting look broken: the generator emits
+        // ZMove, and without this flag the post silently swallowed it.
+        let mut p = profile();
+        p.has_z_axis = true;
+
+        let mut toolpath = Toolpath::new();
+        toolpath.ops.push(Op::ZMove { z: -3.0 });
+        toolpath.ops.push(cut(10.0, 0.0, 600.0, 0.5));
+
+        let out = GrblPost.post(&toolpath, &p);
+        assert!(
+            body(&out).iter().any(|l| l == "G0 Z-3"),
+            "expected a Z move: {out}"
+        );
+    }
+
+    #[test]
+    fn an_unchanged_z_is_not_repeated() {
+        // One line per pass that did not move the axis is wasted serial
+        // bandwidth, which is the scarce resource during a raster engrave.
+        let mut p = profile();
+        p.has_z_axis = true;
+
+        let mut toolpath = Toolpath::new();
+        toolpath.ops.push(Op::ZMove { z: -3.0 });
+        toolpath.ops.push(cut(10.0, 0.0, 600.0, 0.5));
+        toolpath.ops.push(Op::ZMove { z: -3.0 });
+        toolpath.ops.push(cut(20.0, 0.0, 600.0, 0.5));
+
+        let out = GrblPost.post(&toolpath, &p);
+        assert_eq!(
+            body(&out).iter().filter(|l| l.starts_with("G0 Z")).count(),
+            1
+        );
     }
 
     #[test]
