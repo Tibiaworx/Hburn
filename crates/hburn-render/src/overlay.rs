@@ -240,6 +240,18 @@ pub fn build_origin_marker(batch: &mut LineBatch, at: Point, px_per_mm: f64) {
 ///
 /// `up_to` limits how much of the path is drawn, which drives the preview
 /// scrubber. `None` draws all of it.
+/// Draw a generated job, returning the simulated head position.
+///
+/// `start` is where the head sits before the first move, when that is known.
+/// In the relative origin modes it is the job's anchor: the operator zeroed
+/// there, so the machine genuinely begins from it. In absolute mode it is
+/// `None` — the head is wherever it was left.
+///
+/// This used to assume the bed's corner unconditionally and draw a long travel
+/// in from it, which read as the job starting from the bottom-left however the
+/// origin was configured. A guessed travel is worse than no travel: it is the
+/// one line on the canvas that does not correspond to anything the machine
+/// will do.
 pub fn build_toolpath(
     batch: &mut LineBatch,
     toolpath: &Toolpath,
@@ -247,9 +259,14 @@ pub fn build_toolpath(
     up_to: Option<usize>,
     show_travels: bool,
     theme: &crate::CanvasTheme,
+    // Where the head sits before the first move, if that is known. See the
+    // note on this function.
+    start: Option<Point>,
 ) -> Option<Point> {
     let limit = up_to.unwrap_or(toolpath.ops.len()).min(toolpath.ops.len());
-    let mut head = Point::new(0.0, 0.0);
+    // Where the head is before the job's first move. `None` means unknown, and
+    // the leading travel is then not drawn at all rather than invented.
+    let mut head = start;
     let mut color = [0.9, 0.9, 0.9, 1.0];
 
     for op in toolpath.ops.iter().take(limit) {
@@ -260,26 +277,32 @@ pub fn build_toolpath(
                 }
             }
             Op::Rapid { to } => {
-                if show_travels {
-                    batch.line(head, *to, TRAVEL_COLOR);
+                if let Some(from) = head
+                    && show_travels
+                {
+                    batch.line(from, *to, TRAVEL_COLOR);
                 }
-                head = *to;
+                head = Some(*to);
             }
             Op::Cut { to, .. } => {
-                batch.line(head, *to, color);
-                head = *to;
+                if let Some(from) = head {
+                    batch.line(from, *to, color);
+                }
+                head = Some(*to);
             }
             Op::Arc { to, .. } => {
                 // Arcs are flattened upstream today; drawn as a chord if one
                 // ever reaches here so nothing silently disappears.
-                batch.line(head, *to, color);
-                head = *to;
+                if let Some(from) = head {
+                    batch.line(from, *to, color);
+                }
+                head = Some(*to);
             }
             Op::SetLaser { .. } | Op::Dwell { .. } | Op::ZMove { .. } | Op::AirAssist { .. } => {}
         }
     }
 
-    (limit > 0).then_some(head)
+    (limit > 0).then_some(head).flatten()
 }
 
 /// Colour for the selection box and its handles.
@@ -643,7 +666,17 @@ mod tests {
         let tp = generate(&doc, &GenerateOptions::default()).expect("generates");
 
         let mut batch = LineBatch::new();
-        build_toolpath(&mut batch, &tp, &doc, None, true, &CanvasTheme::dark());
+        // A known start, because a single square's only travel is the leading
+        // one and there would otherwise be no travel to tell apart from a cut.
+        build_toolpath(
+            &mut batch,
+            &tp,
+            &doc,
+            None,
+            true,
+            &CanvasTheme::dark(),
+            Some(Point::new(0.0, 0.0)),
+        );
 
         let travels = batch
             .vertices
@@ -661,12 +694,80 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_start_draws_no_leading_travel() {
+        // In absolute mode the head is wherever it was left. Drawing a travel
+        // in from the bed's corner is the one line on the canvas that
+        // corresponds to nothing the machine will do — and it read as the job
+        // starting from the bottom-left whatever the origin was set to.
+        let doc = doc_with_square();
+        let tp = generate(&doc, &GenerateOptions::default()).expect("generates");
+
+        let mut batch = LineBatch::new();
+        build_toolpath(
+            &mut batch,
+            &tp,
+            &doc,
+            None,
+            true,
+            &CanvasTheme::dark(),
+            None,
+        );
+
+        let travels = batch
+            .vertices
+            .chunks_exact(2)
+            .filter(|s| s[0].color == TRAVEL_COLOR)
+            .count();
+        assert_eq!(travels, 0, "invented a travel from an assumed position");
+    }
+
+    #[test]
+    fn a_known_start_draws_the_leading_travel_from_it() {
+        // The relative modes: the operator zeroed at the anchor, so the machine
+        // genuinely begins there and the travel is real.
+        let doc = doc_with_square();
+        let tp = generate(&doc, &GenerateOptions::default()).expect("generates");
+        let anchor = Point::new(5.0, 7.0);
+
+        let mut batch = LineBatch::new();
+        build_toolpath(
+            &mut batch,
+            &tp,
+            &doc,
+            None,
+            true,
+            &CanvasTheme::dark(),
+            Some(anchor),
+        );
+
+        let first = batch
+            .vertices
+            .chunks_exact(2)
+            .find(|s| s[0].color == TRAVEL_COLOR)
+            .expect("a travel should be drawn");
+        assert!(
+            (f64::from(first[0].position[0]) - anchor.x).abs() < 1e-3
+                && (f64::from(first[0].position[1]) - anchor.y).abs() < 1e-3,
+            "travel started at {:?}, not the anchor {anchor:?}",
+            first[0].position
+        );
+    }
+
+    #[test]
     fn travels_can_be_hidden() {
         let doc = doc_with_square();
         let tp = generate(&doc, &GenerateOptions::default()).expect("generates");
 
         let mut batch = LineBatch::new();
-        build_toolpath(&mut batch, &tp, &doc, None, false, &CanvasTheme::dark());
+        build_toolpath(
+            &mut batch,
+            &tp,
+            &doc,
+            None,
+            false,
+            &CanvasTheme::dark(),
+            None,
+        );
         assert!(
             batch
                 .vertices
@@ -681,7 +782,7 @@ mod tests {
         let tp = generate(&doc, &GenerateOptions::default()).expect("generates");
 
         let mut full = LineBatch::new();
-        build_toolpath(&mut full, &tp, &doc, None, true, &CanvasTheme::dark());
+        build_toolpath(&mut full, &tp, &doc, None, true, &CanvasTheme::dark(), None);
         let mut partial = LineBatch::new();
         build_toolpath(
             &mut partial,
@@ -690,6 +791,7 @@ mod tests {
             Some(tp.ops.len() / 2),
             true,
             &CanvasTheme::dark(),
+            None,
         );
 
         assert!(partial.len() < full.len());
@@ -708,6 +810,7 @@ mod tests {
             None,
             true,
             &CanvasTheme::dark(),
+            None,
         )
         .expect("head position");
         // The square closes, so the head ends where cutting began.
@@ -724,7 +827,15 @@ mod tests {
         let tp = generate(&doc, &GenerateOptions::default()).expect("generates");
 
         let mut batch = LineBatch::new();
-        build_toolpath(&mut batch, &tp, &doc, None, false, &CanvasTheme::dark());
+        build_toolpath(
+            &mut batch,
+            &tp,
+            &doc,
+            None,
+            false,
+            &CanvasTheme::dark(),
+            None,
+        );
         let c = batch.vertices[0].color;
         assert!(
             c[0] + c[1] + c[2] > 0.4,
@@ -748,7 +859,15 @@ mod tests {
         let tp = Toolpath::new();
         let mut batch = LineBatch::new();
         assert_eq!(
-            build_toolpath(&mut batch, &tp, &doc, None, true, &CanvasTheme::dark()),
+            build_toolpath(
+                &mut batch,
+                &tp,
+                &doc,
+                None,
+                true,
+                &CanvasTheme::dark(),
+                None
+            ),
             None
         );
         build_job_bounds(&mut batch, &tp, [1.0, 1.0, 0.0, 1.0]);

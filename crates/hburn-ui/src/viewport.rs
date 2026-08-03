@@ -160,6 +160,10 @@ impl Viewport {
                     state.preview_limit,
                     state.show_travels,
                     &self.theme,
+                    // The anchor in the relative modes, `None` in absolute —
+                    // exactly the question of whether the head's starting point
+                    // is known before the job runs.
+                    state.origin_marker,
                 );
                 // Only mark the head while scrubbing; at full extent it would
                 // just sit on the last vertex and add noise.
