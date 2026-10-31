@@ -18,6 +18,7 @@ pub mod glyphs;
 pub mod image_cache;
 pub mod job;
 pub mod layers;
+pub mod material_test_panel;
 pub mod project;
 pub mod shape_tool;
 pub mod snap;
