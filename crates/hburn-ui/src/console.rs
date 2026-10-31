@@ -370,13 +370,15 @@ impl Console {
                     ui.end_row();
                 });
 
-            // Only for machines that have the axis. Unlike the layer settings,
-            // which are saved either way and so are worth showing greyed, a jog
-            // button on a machine with no Z motor has nothing to say.
-            if has_z_axis {
-                ui.add_space(4.0);
+            // Shown greyed rather than hidden, matching the Z rows in Cuts &
+            // Layers and the rest of the app. Hiding it meant a machine that
+            // has a Z axis showed no Z controls and no hint that any existed,
+            // so the feature read as missing rather than as switched off.
+            ui.add_space(4.0);
+            ui.add_enabled_ui(has_z_axis, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Z");
+                    ui.label("Z")
+                        .on_disabled_hover_text("Enable Machine ▸ Z axis fitted to jog Z.");
                     if ui
                         .button("Z+")
                         .on_hover_text("Raise the head — usually away from the work")
@@ -411,7 +413,7 @@ impl Console {
                          crosses the bed comfortably.",
                     );
                 });
-            }
+            });
 
             ui.horizontal_wrapped(|ui| {
                 // The other half of "start from user origin": jog the head to

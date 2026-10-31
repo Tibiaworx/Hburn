@@ -56,6 +56,15 @@ const CONNECTED_REPAINT: Duration = Duration::from_millis(33);
 /// Reference DPI for the zoom percentage: 96 dpi = 3.7795 px/mm.
 const PX_PER_MM_AT_100_PERCENT: f64 = 96.0 / 25.4;
 
+/// Storage key for the machine profile.
+///
+/// The profile describes the *machine* — whether it has a Z axis, what its $30
+/// is, where its zero is measured from. None of that changes between sessions,
+/// and making the operator re-enter it every launch is how a job gets posted
+/// against the wrong settings. The document is saved separately; this is the
+/// bench the document is cut on.
+const PROFILE_KEY: &str = "hburn-device-profile";
+
 pub struct HburnApp {
     dock: DockState<Tab>,
     doc: Document,
@@ -141,6 +150,12 @@ impl HburnApp {
             egui_renderer.callback_resources.insert(images);
         }
 
+        // Restored before the panel is built, so the first frame already
+        // reflects the machine rather than briefly showing stock defaults.
+        let profile: Option<hburn_post::DeviceProfile> = cc
+            .storage
+            .and_then(|storage| eframe::get_value(storage, PROFILE_KEY));
+
         let mut dock = DockState::new(vec![Tab::Canvas]);
         let [_, right] = dock.main_surface_mut().split_right(
             NodeIndex::root(),
@@ -178,7 +193,13 @@ impl HburnApp {
             transform: crate::transform_panel::TransformPanel::new(),
             viewport: Viewport::default(),
             layers: LayersPanel::default(),
-            job: JobPanel::default(),
+            job: {
+                let mut panel = JobPanel::default();
+                if let Some(profile) = profile {
+                    panel.profile = profile;
+                }
+                panel
+            },
             console: Console::default(),
             // Wake the frame loop whenever the machine says something.
             // Without this the UI never notices a connection completing.
@@ -1158,6 +1179,16 @@ impl HburnApp {
 }
 
 impl eframe::App for HburnApp {
+    /// Persist the machine profile.
+    ///
+    /// Called by eframe on its own schedule and at shutdown. Only the machine
+    /// description goes here — the artwork belongs in a project file the user
+    /// named, and quietly restoring a document they never saved would be worse
+    /// than losing it.
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, PROFILE_KEY, &self.job.profile);
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.pump_device();
         self.handle_shortcuts(ctx);
@@ -1384,5 +1415,72 @@ impl egui_dock::TabViewer for Viewer<'_> {
 
     fn closeable(&mut self, _tab: &mut Self::Tab) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PROFILE_KEY;
+    use hburn_post::{DeviceProfile, JobOrigin, StartFrom};
+    use std::collections::HashMap;
+
+    /// eframe's storage, minus the disk. `HburnApp` itself cannot be built in a
+    /// test, but saving goes through `eframe::set_value`/`get_value`, and those
+    /// are the part that can actually fail — a field that does not survive RON.
+    #[derive(Default)]
+    struct MemoryStorage(HashMap<String, String>);
+
+    impl eframe::Storage for MemoryStorage {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+        fn set_string(&mut self, key: &str, value: String) {
+            self.0.insert(key.to_string(), value);
+        }
+        fn remove_string(&mut self, key: &str) {
+            self.0.remove(key);
+        }
+        fn flush(&mut self) {}
+    }
+
+    #[test]
+    fn the_machine_profile_survives_a_restart() {
+        // The reason this exists: "Z axis fitted" reset to off every launch,
+        // which hid the Z jog controls and greyed the layer Z fields until it
+        // was ticked again — so a machine with a Z axis looked like it had no
+        // Z support at all.
+        let mut profile = DeviceProfile::grbl_default();
+        profile.has_z_axis = true;
+        profile.max_spindle_value = 255.0;
+        profile.start_from = StartFrom::UserOrigin;
+        profile.job_origin = JobOrigin::Center;
+
+        let mut storage = MemoryStorage::default();
+        eframe::set_value(&mut storage, PROFILE_KEY, &profile);
+        let restored: DeviceProfile =
+            eframe::get_value(&storage, PROFILE_KEY).expect("profile should load back");
+
+        assert!(restored.has_z_axis, "Z axis setting was lost");
+        assert_eq!(restored.max_spindle_value, 255.0);
+        assert_eq!(restored.start_from, StartFrom::UserOrigin);
+        assert_eq!(restored.job_origin, JobOrigin::Center);
+    }
+
+    #[test]
+    fn a_first_launch_with_nothing_stored_falls_back_to_defaults() {
+        // No entry is the normal state on a fresh install, and must not be an
+        // error — `new` treats `None` as "use the stock profile".
+        let storage = MemoryStorage::default();
+        let restored: Option<DeviceProfile> = eframe::get_value(&storage, PROFILE_KEY);
+        assert!(restored.is_none());
+    }
+
+    #[test]
+    fn a_corrupt_entry_falls_back_rather_than_failing_to_start() {
+        // A hand-edited or truncated app.ron must not stop the app opening.
+        let mut storage = MemoryStorage::default();
+        eframe::Storage::set_string(&mut storage, PROFILE_KEY, "not ron at all {".into());
+        let restored: Option<DeviceProfile> = eframe::get_value(&storage, PROFILE_KEY);
+        assert!(restored.is_none());
     }
 }
