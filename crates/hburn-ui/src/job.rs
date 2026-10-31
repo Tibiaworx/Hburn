@@ -285,6 +285,19 @@ impl JobPanel {
         changed
     }
 
+    /// Make a toolpath built elsewhere the current job.
+    ///
+    /// For jobs that do not come from the document — a material test card.
+    /// Posting here, the same way `regenerate` does, is what lets Preview,
+    /// Frame, Save G-code and Run all work on it unchanged.
+    pub fn load_toolpath(&mut self, toolpath: Toolpath) {
+        self.error = None;
+        self.gcode = Some(GrblPost.post(&toolpath, &self.profile));
+        self.toolpath = Some(toolpath);
+        self.show_preview = true;
+        self.scrub = 1.0;
+    }
+
     fn regenerate(&mut self, doc: &Document) {
         self.error = None;
         match generate(doc, &self.options) {

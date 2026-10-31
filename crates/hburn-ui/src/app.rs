@@ -99,6 +99,7 @@ pub struct HburnApp {
     /// Gates the actions that would throw away unsaved work.
     confirm: ConfirmPrompt,
     trace: crate::trace_panel::TracePanel,
+    material_test: crate::material_test_panel::MaterialTestPanel,
     transform: crate::transform_panel::TransformPanel,
     viewport: Viewport,
     layers: LayersPanel,
@@ -190,6 +191,7 @@ impl HburnApp {
             snap: crate::snap::SnapSettings::default(),
             confirm: ConfirmPrompt::default(),
             trace: crate::trace_panel::TracePanel::default(),
+            material_test: crate::material_test_panel::MaterialTestPanel::default(),
             transform: crate::transform_panel::TransformPanel::new(),
             viewport: Viewport::default(),
             layers: LayersPanel::default(),
@@ -1107,6 +1109,19 @@ impl HburnApp {
                              per-layer Z offset and step in Cuts & Layers are \
                              ignored and no Z words are sent.",
                         );
+
+                    ui.separator();
+                    if ui
+                        .button("Material test…")
+                        .on_hover_text(
+                            "Burn a grid of squares across a range of speeds and \
+                             powers, to find the right setting for a material.",
+                        )
+                        .clicked()
+                    {
+                        self.material_test.open();
+                        ui.close();
+                    }
                 });
                 ui.menu_button("Help", |ui| {
                     ui.label("Hburn — laser design and control");
@@ -1156,6 +1171,24 @@ impl HburnApp {
             return None;
         };
         self.doc.get(*id).filter(|s| s.is_image()).map(|_| *id)
+    }
+
+    /// Run the material test dialog, and make its card the current job.
+    fn material_test_dialog(&mut self, ctx: &egui::Context) {
+        if !self.material_test.is_open() {
+            return;
+        }
+        let fonts = self.fonts.get_or_init(hburn_text::FontLibrary::system);
+        let bed =
+            hburn_geom::Rect::new(0.0, 0.0, self.doc.meta.bed_width, self.doc.meta.bed_height);
+        let absolute = self.job.profile.start_from == hburn_post::StartFrom::Absolute;
+
+        if let crate::material_test_panel::MaterialTestAction::Create(toolpath) =
+            self.material_test.show(ctx, fonts, bed, absolute)
+        {
+            self.job.load_toolpath(toolpath);
+            log::info!("material test card loaded as the current job");
+        }
     }
 
     /// Run the trace dialog and add whatever it produced.
@@ -1283,6 +1316,7 @@ impl eframe::App for HburnApp {
         // — it is modal, and a trace dialog on top of it would be reachable
         // while the app is meant to be blocked.
         self.trace_dialog(&ctx);
+        self.material_test_dialog(&ctx);
         self.confirm_dialog(&ctx);
     }
 }

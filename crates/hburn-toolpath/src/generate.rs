@@ -289,7 +289,7 @@ fn emit_images(
 /// All contours on the layer are filled as one region rather than shape by
 /// shape, so a hole cut in one shape correctly excludes material from another
 /// overlapping it.
-fn emit_fill(
+pub(crate) fn emit_fill(
     toolpath: &mut Toolpath,
     contours: &[Polyline],
     settings: &CutSettings,

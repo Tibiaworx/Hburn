@@ -20,7 +20,11 @@
 pub mod fill;
 pub mod generate;
 pub mod ir;
+pub mod material_test;
 
 pub use fill::{FillOptions, Span, generate_fill};
 pub use generate::{GenerateOptions, ToolpathError, generate};
 pub use ir::{LaserMode, Op, Toolpath};
+pub use material_test::{
+    Card, Labels, MAX_STEPS, MaterialTest, MaterialTestError, Sweep, TestMode,
+};
