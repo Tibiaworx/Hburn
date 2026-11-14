@@ -1,7 +1,8 @@
 //! GRBL-family post-processor.
 
+use crate::arcfit::{self, ARC_TOLERANCE_MM, Segment};
 use crate::{DeviceProfile, PostProcessor};
-use hburn_geom::Vec2;
+use hburn_geom::{Point, Vec2};
 use hburn_toolpath::{LaserMode, Op, Toolpath};
 use std::fmt::Write as _;
 
@@ -26,9 +27,12 @@ struct ModalState {
     power: Option<f64>,
     laser_on: bool,
     mode: Option<LaserMode>,
-    /// `G0` or `G1`; GRBL is modal on motion, so a run of cuts needs one `G1`.
+    /// `G0`, `G1`, `G2` or `G3`; GRBL is modal on motion, so a run of cuts
+    /// needs one `G1`.
     motion: Option<&'static str>,
     z: Option<f64>,
+    /// Where the head is, in job coordinates. Arcs are written relative to it.
+    pos: Option<Point>,
 }
 
 impl PostProcessor for GrblPost {
@@ -47,8 +51,51 @@ impl PostProcessor for GrblPost {
 
         self.preamble(&mut out, profile);
 
-        for op in &toolpath.ops {
-            self.emit(&mut out, op, profile, &mut modal, offset);
+        let fit = arcs_enabled(profile);
+        let ops = &toolpath.ops;
+        let mut i = 0;
+        while i < ops.len() {
+            if fit
+                && let Some(start) = modal.pos
+                && let Op::Cut { feed, power, .. } = ops[i]
+            {
+                // A run of cuts at one setting is one stroke of the beam; only
+                // within it may lines be merged and arcs fitted.
+                let points: Vec<Point> = ops[i..]
+                    .iter()
+                    .map_while(|op| match *op {
+                        Op::Cut {
+                            to,
+                            feed: f,
+                            power: p,
+                        } if f == feed && p == power => Some(to),
+                        _ => None,
+                    })
+                    .collect();
+                if points.len() >= 2 {
+                    for segment in arcfit::fit(start, &points, ARC_TOLERANCE_MM) {
+                        let op = match segment {
+                            Segment::Line(to) => Op::Cut { to, feed, power },
+                            Segment::Arc {
+                                to,
+                                center,
+                                clockwise,
+                            } => Op::Arc {
+                                to,
+                                center,
+                                clockwise,
+                                feed,
+                                power,
+                            },
+                        };
+                        self.emit(&mut out, &op, profile, &mut modal, offset);
+                    }
+                    i += points.len();
+                    continue;
+                }
+            }
+            self.emit(&mut out, &ops[i], profile, &mut modal, offset);
+            i += 1;
         }
 
         self.epilogue(&mut out, profile, &modal);
@@ -155,6 +202,7 @@ impl GrblPost {
                 );
                 out.push_str(line.trim_start());
                 out.push('\n');
+                modal.pos = Some(*to);
             }
 
             Op::Cut { to, feed, power } => {
@@ -172,6 +220,7 @@ impl GrblPost {
                 self.append_feed_and_power(&mut line, *feed, *power, profile, modal);
                 out.push_str(line.trim_start());
                 out.push('\n');
+                modal.pos = Some(*to);
             }
 
             Op::Arc {
@@ -181,23 +230,45 @@ impl GrblPost {
                 feed,
                 power,
             } => {
-                // GRBL wants I/J as offsets from the *current* position, but
-                // the IR stores an absolute centre. Recovering the offset needs
-                // the arc's start point, which is the previous op's endpoint —
-                // so arcs are flattened upstream in M3 and this branch only
-                // runs once arc emission is wired to a position-tracking pass.
+                // I/J are offsets from where the head actually is, which is
+                // the previous endpoint as written — rounded — not as computed.
+                // Measuring from the unrounded point would leave the start and
+                // end radii disagreeing, which GRBL rejects (error:33).
+                let Some(from) = modal.pos else {
+                    // Nowhere to measure from: a straight line is still safe.
+                    let line = Op::Cut {
+                        to: *to,
+                        feed: *feed,
+                        power: *power,
+                    };
+                    self.emit(out, &line, profile, modal, offset);
+                    return;
+                };
+                let written = |mm: f64| -> f64 {
+                    let text = self.coord(mm, profile);
+                    text.parse().unwrap_or(0.0)
+                };
+                let i = self.units(center.x - offset.x, profile) - written(from.x - offset.x);
+                let j = self.units(center.y - offset.y, profile) - written(from.y - offset.y);
+
                 let code = if *clockwise { "G2" } else { "G3" };
-                modal.motion = None;
-                let mut line = format!(
-                    "{code} X{} Y{} I{} J{}",
+                let mut line = String::new();
+                if modal.motion != Some(code) {
+                    line.push_str(code);
+                    modal.motion = Some(code);
+                }
+                let _ = write!(
+                    line,
+                    " X{} Y{} I{} J{}",
                     self.coord(to.x - offset.x, profile),
                     self.coord(to.y - offset.y, profile),
-                    self.coord(center.x - offset.x, profile),
-                    self.coord(center.y - offset.y, profile)
+                    format_number(i, profile.decimals),
+                    format_number(j, profile.decimals)
                 );
                 self.append_feed_and_power(&mut line, *feed, *power, profile, modal);
-                out.push_str(&line);
+                out.push_str(line.trim_start());
                 out.push('\n');
+                modal.pos = Some(*to);
             }
         }
     }
@@ -264,9 +335,23 @@ impl GrblPost {
 
     /// Format a coordinate, converting to inches if the profile asks.
     fn coord(&self, mm: f64, profile: &DeviceProfile) -> String {
-        let value = if profile.use_inches { mm / 25.4 } else { mm };
-        format_number(value, profile.decimals)
+        format_number(self.units(mm, profile), profile.decimals)
     }
+
+    /// Millimetres converted to the program's units, unrounded.
+    fn units(&self, mm: f64, profile: &DeviceProfile) -> f64 {
+        if profile.use_inches { mm / 25.4 } else { mm }
+    }
+}
+
+/// Whether to fit arcs for this machine.
+///
+/// GRBL rejects an arc whose start and end radii differ by more than 5 µm (and
+/// 0.1%). Rounding to fewer places than this can exceed that on small arcs, so
+/// coarse output falls back to plain lines.
+fn arcs_enabled(profile: &DeviceProfile) -> bool {
+    let needed = if profile.use_inches { 4 } else { 3 };
+    profile.fit_arcs && profile.decimals >= needed
 }
 
 /// Format with at most `decimals` places, trimming trailing zeros.

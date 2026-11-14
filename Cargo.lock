@@ -1462,8 +1462,10 @@ dependencies = [
  "hburn-geom",
  "hburn-import",
  "hburn-toolpath",
+ "kurbo",
  "log",
  "serde",
+ "serde_json",
  "thiserror 2.0.19",
 ]
 

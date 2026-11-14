@@ -228,10 +228,10 @@ impl JobPanel {
 
     /// Re-post the existing toolpath.
     ///
-    /// The IR is always in bed coordinates, so changing where the job starts
-    /// changes only the G-code — no need to re-run generation, which for a
-    /// raster engrave is seconds of work.
-    fn repost(&mut self) {
+    /// The IR is always in bed coordinates, so changing where the job starts —
+    /// or any other machine setting — changes only the G-code. No need to
+    /// re-run generation, which for a raster engrave is seconds of work.
+    pub fn repost(&mut self) {
         if let Some(toolpath) = &self.toolpath {
             self.gcode = Some(GrblPost.post(toolpath, &self.profile));
         }

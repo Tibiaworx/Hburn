@@ -14,6 +14,7 @@
 //! Keeping all of it here is what lets the geometry above stay portable between
 //! machines, and what makes adding a firmware dialect a single-crate change.
 
+pub mod arcfit;
 pub mod frame;
 pub mod grbl;
 pub mod origin;
@@ -65,6 +66,16 @@ pub struct DeviceProfile {
     /// Which point of the job lands on zero, when the mode is relative.
     #[serde(default)]
     pub job_origin: origin::JobOrigin,
+    /// Write curves as `G2`/`G3` arcs instead of many short lines.
+    ///
+    /// On by default: short lines starve the controller's planner on fast cuts
+    /// and the head hesitates. Off is for controllers with broken arc support.
+    #[serde(default = "default_fit_arcs")]
+    pub fit_arcs: bool,
+}
+
+fn default_fit_arcs() -> bool {
+    true
 }
 
 /// Absolute, matching how the canvas has always behaved.
@@ -98,6 +109,7 @@ impl DeviceProfile {
             // move rather than running the job in the wrong place.
             start_from: origin::StartFrom::Absolute,
             job_origin: origin::JobOrigin::default(),
+            fit_arcs: true,
         }
     }
 }

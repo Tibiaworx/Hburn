@@ -14,5 +14,7 @@ thiserror.workspace = true
 log.workspace = true
 
 [dev-dependencies]
+kurbo.workspace = true
+serde_json.workspace = true
 hburn-doc.workspace = true
 hburn-import.workspace = true

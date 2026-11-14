@@ -311,16 +311,18 @@ impl Worker {
             return false;
         };
 
-        let mut lines = Vec::new();
+        // One write for everything that fits, not one per line: each write
+        // waits for the USB adapter to drain, and paying that per line on a
+        // curve made of short moves is enough to starve the planner.
+        let mut batch = String::new();
         while let Some(line) = job.next_line() {
-            lines.push(line);
+            batch.push_str(&line);
+            batch.push('\n');
         }
 
-        let sent = !lines.is_empty();
-        for line in lines {
-            if !self.write_raw(format!("{line}\n").as_bytes(), events) {
-                break;
-            }
+        let sent = !batch.is_empty();
+        if sent {
+            self.write_raw(batch.as_bytes(), events);
         }
 
         self.report_progress(events);
