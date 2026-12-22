@@ -271,4 +271,11 @@ format (plain XML) for import interop is planned in M2.
 
 ## Licence
 
-MIT OR Apache-2.0.
+Licensed under either of
+
+- MIT licence ([LICENSE-MIT](LICENSE-MIT))
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+
+at your option. Unless you explicitly state otherwise, any contribution intentionally
+submitted for inclusion in this work shall be dual licensed as above, without any
+additional terms or conditions.
