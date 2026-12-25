@@ -4,6 +4,7 @@
 //! line geometry to a wgpu paint callback rendered inside egui's own render
 //! pass.
 
+use crate::icons::{Icon, IconButton};
 use crate::tool::{Modifiers, Tool, ToolAction, ToolContext, ToolKey};
 use egui_wgpu::{CallbackTrait, wgpu};
 use hburn_doc::{Document, Selection};
@@ -139,6 +140,8 @@ impl Viewport {
             self.context_menu(&response, state, &mut actions);
         }
 
+        self.paint_backdrop(ui, rect, ppp);
+
         // Rebuild geometry for this frame. Cheap because it is clipped to the
         // visible region.
         self.batch.clear();
@@ -218,6 +221,30 @@ impl Viewport {
         actions
     }
 
+    /// Fill in the canvas and the bed, underneath everything else.
+    ///
+    /// The bed is a different shade from its surroundings so that artwork
+    /// hanging off the edge is obvious without having to find the outline.
+    fn paint_backdrop(&self, ui: &egui::Ui, rect: egui::Rect, ppp: f64) {
+        let palette = crate::theme::Palette::of(ui);
+        let painter = ui.painter().with_clip_rect(rect);
+        painter.rect_filled(rect, 0.0, palette.canvas);
+
+        #[allow(clippy::cast_possible_truncation)]
+        let corner = |x: f64, y: f64| {
+            let px = self.camera.world_to_screen(Point::new(x, y)) / ppp;
+            rect.center() + egui::vec2(px.x as f32, px.y as f32)
+        };
+        painter.rect_filled(
+            egui::Rect::from_two_pos(
+                corner(self.bed.x0, self.bed.y0),
+                corner(self.bed.x1, self.bed.y1),
+            ),
+            0.0,
+            palette.bed,
+        );
+    }
+
     /// The canvas context menu.
     ///
     /// Opened by a right *click*. Right *drag* still pans — egui distinguishes
@@ -255,7 +282,13 @@ impl Viewport {
             if ids.is_empty() {
                 ui.label("Nothing selected");
                 ui.separator();
-                if ui.button("Move artwork to bed origin").clicked() {
+                if ui
+                    .add(IconButton::new(
+                        Icon::MoveToOrigin,
+                        "Move artwork to bed origin",
+                    ))
+                    .clicked()
+                {
                     Self::push_move_to_origin_impl(state.doc, actions);
                     ui.close();
                 }
@@ -266,7 +299,7 @@ impl Viewport {
             // nothing behaves identically to no group and just adds state.
             let can_group = ids.len() > 1;
             if ui
-                .add_enabled(can_group, egui::Button::new("Group"))
+                .add_enabled(can_group, IconButton::new(Icon::Group, "Group"))
                 .on_hover_text("Select and move these together.")
                 .on_disabled_hover_text("Select two or more shapes to group them.")
                 .clicked()
@@ -279,7 +312,10 @@ impl Viewport {
             }
 
             if ui
-                .add_enabled(!groups.is_empty(), egui::Button::new("Ungroup"))
+                .add_enabled(
+                    !groups.is_empty(),
+                    IconButton::new(Icon::Ungroup, "Ungroup"),
+                )
                 .on_disabled_hover_text("The selection is not grouped.")
                 .clicked()
             {
@@ -303,7 +339,7 @@ impl Viewport {
             if ui
                 .add_enabled(
                     image.is_some(),
-                    egui::Button::new("Trace image to outlines…"),
+                    IconButton::new(Icon::Trace, "Trace image to outlines…"),
                 )
                 .on_disabled_hover_text("Select a single image to trace it.")
                 .clicked()
@@ -313,7 +349,9 @@ impl Viewport {
                 ui.close();
             }
 
-            ui.menu_button("Send to layer", |ui| {
+            // Indented by an empty icon, to line up with its neighbours.
+            let indent = egui::Atom::custom(egui::Id::NULL, egui::vec2(18.0, 1.0));
+            ui.menu_button((indent, "Send to layer"), |ui| {
                 // Only layers that already carry work, plus the first free one.
                 // Thirty rows would be a wall of numbers to scroll past.
                 let mut offered: Vec<u8> =
@@ -333,14 +371,23 @@ impl Viewport {
                 }
             });
 
-            if ui.button("Move artwork to bed origin").clicked() {
+            if ui
+                .add(IconButton::new(
+                    Icon::MoveToOrigin,
+                    "Move artwork to bed origin",
+                ))
+                .clicked()
+            {
                 Self::push_move_to_origin_impl(state.doc, actions);
                 ui.close();
             }
 
             ui.separator();
 
-            if ui.button("Delete").clicked() {
+            if ui
+                .add(IconButton::new(Icon::Trash, "Delete").shortcut("Del"))
+                .clicked()
+            {
                 actions.push(ToolAction::Edit(Box::new(hburn_doc::DeleteShapes::new(
                     ids.clone(),
                 ))));

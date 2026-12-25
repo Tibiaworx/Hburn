@@ -3,13 +3,14 @@
 use crate::MSAA_SAMPLES;
 use crate::confirm::{Choice, ConfirmPrompt, PendingAction};
 use crate::console::Console;
-use crate::device_worker::{DeviceEvent, DeviceHandle};
+use crate::device_worker::{DeviceCommand, DeviceEvent, DeviceHandle};
+use crate::icons::{Icon, IconButton};
 use crate::job::JobPanel;
 use crate::layers::LayersPanel;
 use crate::tool::{SelectTool, ToolAction};
 use crate::viewport::Viewport;
 use egui_dock::{DockArea, DockState, NodeIndex};
-use hburn_device::MachineStatus;
+use hburn_device::{MachineState, MachineStatus};
 use hburn_doc::{Document, History, Selection, TransformShapes};
 use hburn_geom::{Unit, Vec2};
 use hburn_import::SvgOptions;
@@ -31,6 +32,7 @@ pub enum Tab {
     Shape,
     Layers,
     Job,
+    Control,
     Console,
 }
 
@@ -41,6 +43,7 @@ impl Tab {
             Self::Shape => "Shape",
             Self::Layers => "Cuts & Layers",
             Self::Job => "Job",
+            Self::Control => "Control",
             Self::Console => "Console",
         }
     }
@@ -129,6 +132,8 @@ impl HburnApp {
     /// permanently blank viewport.
     #[must_use]
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        crate::theme::install(&cc.egui_ctx);
+
         let render_state = cc
             .wgpu_render_state
             .as_ref()
@@ -158,13 +163,15 @@ impl HburnApp {
             .and_then(|storage| eframe::get_value(storage, PROFILE_KEY));
 
         let mut dock = DockState::new(vec![Tab::Canvas]);
-        let [_, right] = dock.main_surface_mut().split_right(
+        let [canvas, right] = dock.main_surface_mut().split_right(
             NodeIndex::root(),
             0.66,
             vec![Tab::Shape, Tab::Layers, Tab::Job],
         );
         dock.main_surface_mut()
-            .split_below(right, 0.55, vec![Tab::Console]);
+            .split_below(right, 0.51, vec![Tab::Control]);
+        dock.main_surface_mut()
+            .split_below(canvas, 0.82, vec![Tab::Console]);
 
         Self {
             dock,
@@ -379,7 +386,10 @@ impl HburnApp {
                 // Labelled with what they do. The old rfd dialog could only
                 // offer Yes/No/Cancel, where "Yes" to "discard your changes?"
                 // reads as "yes, discard" but actually meant "save first".
-                if ui.button("Save").clicked() {
+                if ui
+                    .add(IconButton::new(Icon::Save, "Save").filled(crate::theme::PRIMARY_FILL))
+                    .clicked()
+                {
                     choice = Some(Choice::Save);
                 }
                 if ui.button("Discard").clicked() {
@@ -837,7 +847,8 @@ impl HburnApp {
     /// The vertical tool strip down the left edge.
     fn tool_strip(&mut self, ui: &mut egui::Ui) {
         egui::Panel::left("hburn-tools")
-            .exact_size(46.0)
+            .exact_size(52.0)
+            .resizable(false)
             .show(ui, |ui| {
                 if let Some(id) = crate::tool_strip::ui(ui, self.active_tool) {
                     self.active_tool = id;
@@ -950,29 +961,132 @@ impl HburnApp {
         });
     }
 
+    /// The row of common actions under the menus, with the machine at its end.
+    fn toolbar(&mut self, ui: &mut egui::Ui) {
+        const SIDE: f32 = 32.0;
+
+        egui::Panel::top("hburn-toolbar").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                let button = |ui: &mut egui::Ui, icon, name: &str, keys: &str, enabled| {
+                    let hint = if keys.is_empty() {
+                        name.to_string()
+                    } else {
+                        format!("{name}  ({keys})")
+                    };
+                    ui.add_enabled(enabled, IconButton::square(icon, name, SIDE).quiet())
+                        .on_hover_text(&hint)
+                        .on_disabled_hover_text(&hint)
+                        .clicked()
+                };
+
+                if button(ui, Icon::New, "New", "Ctrl+N", true) {
+                    self.new_document();
+                }
+                if button(ui, Icon::Open, "Open", "Ctrl+O", true) {
+                    self.open_project();
+                }
+                if button(ui, Icon::Save, "Save", "Ctrl+S", true) {
+                    self.save_project();
+                }
+                if button(ui, Icon::Import, "Import artwork", "", true) {
+                    self.import_artwork();
+                }
+                ui.separator();
+                if button(ui, Icon::Undo, "Undo", "Ctrl+Z", self.history.can_undo()) {
+                    self.undo();
+                }
+                if button(ui, Icon::Redo, "Redo", "Ctrl+Y", self.history.can_redo()) {
+                    self.redo();
+                }
+                ui.separator();
+                if button(ui, Icon::ZoomFit, "Zoom to fit", "", true) {
+                    self.needs_fit = true;
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    self.machine_corner(ui);
+                });
+            });
+        });
+    }
+
+    /// What the machine is doing, and the way to stop it.
+    ///
+    /// Stop is also on the Job panel, but that is one tab of several: with Cuts
+    /// & Layers in front there was no Stop on screen at all. This one is at the
+    /// same spot in the window whatever else is open.
+    fn machine_corner(&mut self, ui: &mut egui::Ui) {
+        let connected = self.console.is_connected();
+        let stop = IconButton::new(Icon::Stop, "Stop").min_size(egui::vec2(88.0, 32.0));
+        if ui
+            .add_enabled(
+                connected,
+                if connected {
+                    stop.filled(crate::theme::STOP_FILL)
+                } else {
+                    stop
+                },
+            )
+            .on_hover_text(crate::job::STOP_HINT)
+            .on_disabled_hover_text("Not connected")
+            .clicked()
+        {
+            self.device.send(DeviceCommand::AbortJob);
+        }
+
+        let state = match &self.status {
+            Some(status) if connected => status.state,
+            _ if connected => MachineState::Connecting,
+            _ => MachineState::Disconnected,
+        };
+        let (label, color) = crate::theme::machine_state(state, crate::theme::Palette::of(ui));
+        crate::theme::chip(ui, label, color);
+
+        if let Some(progress) = &self.job.progress
+            && progress.state.is_active()
+        {
+            ui.monospace(format!("{:.0}%", progress.fraction() * 100.0))
+                .on_hover_text("Lines of the job the machine has accepted");
+        }
+    }
+
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
         egui::Panel::top("hburn-menu").show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("File", |ui| {
-                    if ui.button("New").clicked() {
+                    if ui
+                        .add(IconButton::new(Icon::New, "New").shortcut("Ctrl+N"))
+                        .clicked()
+                    {
                         ui.close();
                         self.new_document();
                     }
-                    if ui.button("Open…").clicked() {
+                    if ui
+                        .add(IconButton::new(Icon::Open, "Open…").shortcut("Ctrl+O"))
+                        .clicked()
+                    {
                         ui.close();
                         self.open_project();
                     }
-                    if ui.button("Save").clicked() {
+                    if ui
+                        .add(IconButton::new(Icon::Save, "Save").shortcut("Ctrl+S"))
+                        .clicked()
+                    {
                         ui.close();
                         self.save_project();
                     }
-                    if ui.button("Save As…").clicked() {
+                    if ui
+                        .add(IconButton::new(Icon::Blank, "Save As…").shortcut("Ctrl+Shift+S"))
+                        .clicked()
+                    {
                         ui.close();
                         self.save_project_as();
                     }
                     ui.separator();
                     if ui
-                        .button("Import artwork…")
+                        .add(IconButton::new(Icon::Import, "Import artwork…"))
                         .on_hover_text(
                             "SVG, or a bitmap: PNG, JPEG, WebP, BMP, GIF, TIFF, \
                              TGA, QOI, PNM. Dropping a file on the window works \
@@ -985,7 +1099,7 @@ impl HburnApp {
                         self.import_artwork();
                     }
                     ui.separator();
-                    if ui.button("Quit").clicked() {
+                    if ui.add(IconButton::new(Icon::Blank, "Quit")).clicked() {
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 });
@@ -995,7 +1109,10 @@ impl HburnApp {
                         .undo_label()
                         .map_or_else(|| "Undo".to_string(), |l| format!("Undo {l}"));
                     if ui
-                        .add_enabled(self.history.can_undo(), egui::Button::new(undo))
+                        .add_enabled(
+                            self.history.can_undo(),
+                            IconButton::new(Icon::Undo, &undo).shortcut("Ctrl+Z"),
+                        )
                         .clicked()
                     {
                         self.undo();
@@ -1007,7 +1124,10 @@ impl HburnApp {
                         .redo_label()
                         .map_or_else(|| "Redo".to_string(), |l| format!("Redo {l}"));
                     if ui
-                        .add_enabled(self.history.can_redo(), egui::Button::new(redo))
+                        .add_enabled(
+                            self.history.can_redo(),
+                            IconButton::new(Icon::Redo, &redo).shortcut("Ctrl+Y"),
+                        )
                         .clicked()
                     {
                         self.redo();
@@ -1023,7 +1143,10 @@ impl HburnApp {
                     // out, so it belongs in the menu rather than in a tooltip.
                     let offset = self.origin_offset();
                     if ui
-                        .add_enabled(offset.is_some(), egui::Button::new("Move to bed origin"))
+                        .add_enabled(
+                            offset.is_some(),
+                            IconButton::new(Icon::MoveToOrigin, "Move to bed origin"),
+                        )
                         .on_hover_text(
                             "Shift everything so the lower-left corner of the artwork \
                              sits at X0 Y0.",
@@ -1044,7 +1167,7 @@ impl HburnApp {
                     let response = ui
                         .add_enabled(
                             image.is_some(),
-                            egui::Button::new("Trace image to outlines…"),
+                            IconButton::new(Icon::Trace, "Trace image to outlines…"),
                         )
                         .on_hover_text(
                             "Find the edges in a bitmap and produce outlines to cut. \
@@ -1061,7 +1184,10 @@ impl HburnApp {
                 });
 
                 ui.menu_button("View", |ui| {
-                    if ui.button("Zoom to fit").clicked() {
+                    if ui
+                        .add(IconButton::new(Icon::ZoomFit, "Zoom to fit"))
+                        .clicked()
+                    {
                         self.needs_fit = true;
                         ui.close();
                     }
@@ -1132,7 +1258,7 @@ impl HburnApp {
 
                     ui.separator();
                     if ui
-                        .button("Material test…")
+                        .add(IconButton::new(Icon::Grid, "Material test…"))
                         .on_hover_text(
                             "Burn a grid of squares across a range of speeds and \
                              powers, to find the right setting for a material.",
@@ -1169,7 +1295,11 @@ impl HburnApp {
                     self.viewport.camera.px_per_mm * 100.0 / PX_PER_MM_AT_100_PERCENT
                 ));
                 ui.separator();
-                ui.weak(format!("{} shapes", self.doc.len()));
+                let count = self.doc.len();
+                ui.weak(format!(
+                    "{count} shape{}",
+                    if count == 1 { "" } else { "s" }
+                ));
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.weak(format!(
@@ -1256,6 +1386,7 @@ impl eframe::App for HburnApp {
         self.handle_close_request(ui.ctx());
         self.handle_dropped_files(&ui.ctx().clone());
         self.menu_bar(ui);
+        self.toolbar(ui);
         self.tool_options(ui);
         self.status_bar(ui);
         // After the top and bottom bars so it does not push them inward, and
@@ -1271,7 +1402,7 @@ impl eframe::App for HburnApp {
         self.shape_tool.layer = self.current_layer;
         self.text_tool.layer = self.current_layer;
 
-        let style = egui_dock::Style::from_egui(ui.style().as_ref());
+        let style = crate::theme::dock_style(ui.style());
         let mut actions = Vec::new();
         let mut material_actions = Vec::new();
         let fonts = self.fonts.get_or_init(hburn_text::FontLibrary::system);
@@ -1461,7 +1592,9 @@ impl egui_dock::TabViewer for Viewer<'_> {
                 );
             }
 
-            Tab::Console => self.console.ui(
+            Tab::Console => self.console.log_ui(ui, self.device, self.job.is_running()),
+
+            Tab::Control => self.console.control_ui(
                 ui,
                 self.device,
                 self.status,
@@ -1469,6 +1602,25 @@ impl egui_dock::TabViewer for Viewer<'_> {
                 self.job.is_running(),
             ),
         }
+    }
+
+    /// The Job panel scrolls itself, around a pinned row of machine controls.
+    fn scroll_bars(&self, tab: &Self::Tab) -> [bool; 2] {
+        let own = matches!(tab, Tab::Canvas | Tab::Job | Tab::Console);
+        [!own, !own]
+    }
+
+    /// The canvas runs to the edges of its panel; everything else is inset.
+    fn tab_style_override(
+        &self,
+        tab: &Self::Tab,
+        global: &egui_dock::TabStyle,
+    ) -> Option<egui_dock::TabStyle> {
+        (*tab == Tab::Canvas).then(|| {
+            let mut style = global.clone();
+            style.tab_body.inner_margin = egui::Margin::ZERO;
+            style
+        })
     }
 
     fn closeable(&mut self, _tab: &mut Self::Tab) -> bool {

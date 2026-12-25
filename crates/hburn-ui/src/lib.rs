@@ -7,6 +7,7 @@
 //! - [`viewport`] — the design canvas: pan/zoom, and a wgpu paint callback that
 //!   draws into egui's own render pass.
 //! - [`console`] — connection, jogging, real-time control and scrollback.
+//! - [`theme`] and [`icons`] — colours, spacing and the drawn icon set.
 //! - [`app`] — the docked shell that owns and wires the above.
 
 pub mod app;
@@ -15,6 +16,7 @@ pub mod console;
 pub mod device_worker;
 pub mod file_dialog;
 pub mod glyphs;
+pub mod icons;
 pub mod image_cache;
 pub mod job;
 pub mod layers;
@@ -23,6 +25,7 @@ pub mod project;
 pub mod shape_tool;
 pub mod snap;
 pub mod text_tool;
+pub mod theme;
 pub mod tool;
 pub mod tool_strip;
 pub mod trace_panel;

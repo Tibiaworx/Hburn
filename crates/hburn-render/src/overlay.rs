@@ -6,15 +6,22 @@ use hburn_geom::{MACHINE_TOLERANCE_MM, Point, Rect, flatten_bezpath, render_tole
 use hburn_toolpath::{Op, Toolpath};
 
 /// Colour for travel moves: thin, red, unmistakably not a cut.
-pub const TRAVEL_COLOR: [f32; 4] = [0.85, 0.25, 0.25, 0.55];
+pub const TRAVEL_COLOR: [f32; 4] = [0.69, 0.05, 0.05, 0.55];
 
 /// Colour for the simulated head position marker.
 pub const HEAD_COLOR: [f32; 4] = [1.0, 1.0, 1.0, 0.9];
 
+/// Opacity of a layer that will not be sent to the machine.
+///
+/// Faint enough to tell from one that will, and no fainter: a freshly imported
+/// drawing is on such a layer, and at a third opacity a black one could not be
+/// found on the bed at all.
+const IDLE_LAYER_ALPHA: f32 = 0.7;
+
 /// Smallest luminance gap between a drawn colour and the background.
 ///
 /// Below this the line is technically drawn and practically invisible.
-const MIN_CONTRAST: f32 = 0.14;
+const MIN_CONTRAST: f32 = 0.19;
 
 /// Perceived brightness of a linear RGB colour.
 fn luminance(c: [f32; 4]) -> f32 {
@@ -101,7 +108,7 @@ pub fn build_document(
         // cut is obvious at a glance.
         let mut color = legible(layer.color, theme.background);
         if !layer.should_output() {
-            color[3] *= 0.35;
+            color[3] *= IDLE_LAYER_ALPHA;
         }
 
         let contours = flatten_bezpath(&shape.world_path(), tolerance);
@@ -206,7 +213,7 @@ fn contours_extent(contours: &[hburn_geom::Polyline]) -> Option<f64> {
 }
 
 /// Colour for the job origin marker.
-pub const ORIGIN_COLOR: [f32; 4] = [0.20, 0.90, 0.40, 0.95];
+pub const ORIGIN_COLOR: [f32; 4] = [0.03, 0.79, 0.13, 0.95];
 
 /// Half-size of the job origin marker, in screen pixels.
 const ORIGIN_MARKER_PX: f64 = 11.0;
@@ -306,10 +313,10 @@ pub fn build_toolpath(
 }
 
 /// Colour for the selection box and its handles.
-pub const SELECTION_COLOR: [f32; 4] = [0.20, 0.60, 1.00, 0.95];
+pub const SELECTION_COLOR: [f32; 4] = [0.03, 0.32, 1.00, 0.95];
 
 /// Colour for the rubber-band rectangle.
-pub const BAND_COLOR: [f32; 4] = [0.20, 0.60, 1.00, 0.55];
+pub const BAND_COLOR: [f32; 4] = [0.03, 0.32, 1.00, 0.55];
 
 /// Half-width of a transform handle, in screen pixels.
 const HANDLE_HALF_PX: f64 = 4.0;
@@ -355,14 +362,14 @@ pub fn build_band(batch: &mut LineBatch, rect: Rect) {
 ///
 /// Deliberately not the selection blue: a guide is a transient hint about
 /// something the shape has latched onto, not part of the selection itself.
-pub const GUIDE_COLOR: [f32; 4] = [1.00, 0.35, 0.75, 0.80];
+pub const GUIDE_COLOR: [f32; 4] = [1.00, 0.10, 0.52, 0.80];
 
 /// Geometry a dialog is proposing but has not added to the document.
 ///
 /// Amber rather than the selection blue, because this is not selected and not
 /// yet real — mistaking a proposal for something already in the document is
 /// how a trace gets added twice.
-pub const GHOST_COLOR: [f32; 4] = [1.00, 0.70, 0.20, 0.90];
+pub const GHOST_COLOR: [f32; 4] = [1.00, 0.45, 0.03, 0.90];
 
 /// Draw the alignment guides for a drag that has latched onto a target.
 ///

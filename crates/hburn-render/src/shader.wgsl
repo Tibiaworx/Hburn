@@ -29,7 +29,19 @@ fn vs_main(in: VertexInput) -> VertexOutput {
     return out;
 }
 
+// For a target that converts to sRGB when it is written to.
 @fragment
-fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+fn fs_main_linear(in: VertexOutput) -> @location(0) vec4<f32> {
     return in.color;
+}
+
+// For a target that stores what it is given. egui prefers one of these, and
+// without the conversion every layer colour comes out darker than the one that
+// was picked.
+@fragment
+fn fs_main_gamma(in: VertexOutput) -> @location(0) vec4<f32> {
+    let c = clamp(in.color.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    let low = c * 12.92;
+    let high = 1.055 * pow(c, vec3<f32>(1.0 / 2.4)) - 0.055;
+    return vec4<f32>(select(high, low, c <= vec3<f32>(0.0031308)), in.color.a);
 }

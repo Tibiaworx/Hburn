@@ -13,7 +13,7 @@ pub struct CanvasTheme {
     pub out_of_bounds: [f32; 4],
     /// What the canvas is drawn on top of.
     ///
-    /// Not painted by this crate — egui clears the surface — but needed to
+    /// Not painted by this crate — the UI fills the bed — but needed to
     /// decide whether a layer colour would come out invisible against it. Layer
     /// 0 defaults to black, which on the dark theme is black on near-black.
     pub background: [f32; 4],
@@ -24,12 +24,12 @@ impl CanvasTheme {
     #[must_use]
     pub const fn dark() -> Self {
         Self {
-            bed_outline: [0.85, 0.85, 0.90, 1.00],
-            grid_minor: [1.00, 1.00, 1.00, 0.06],
-            grid_major: [1.00, 1.00, 1.00, 0.16],
-            origin: [0.20, 0.90, 0.40, 0.90],
-            out_of_bounds: [0.90, 0.30, 0.30, 0.50],
-            background: [0.05, 0.05, 0.06, 1.00],
+            bed_outline: [0.26, 0.30, 0.37, 1.00],
+            grid_minor: [1.00, 1.00, 1.00, 0.035],
+            grid_major: [1.00, 1.00, 1.00, 0.10],
+            origin: [0.03, 0.79, 0.13, 0.90],
+            out_of_bounds: [0.79, 0.07, 0.07, 0.50],
+            background: [0.013, 0.015, 0.019, 1.00],
         }
     }
 
@@ -37,11 +37,11 @@ impl CanvasTheme {
     #[must_use]
     pub const fn light() -> Self {
         Self {
-            bed_outline: [0.10, 0.10, 0.15, 1.00],
+            bed_outline: [0.10, 0.11, 0.14, 1.00],
             grid_minor: [0.00, 0.00, 0.00, 0.07],
             grid_major: [0.00, 0.00, 0.00, 0.18],
-            origin: [0.00, 0.55, 0.20, 0.90],
-            out_of_bounds: [0.80, 0.10, 0.10, 0.45],
+            origin: [0.00, 0.26, 0.03, 0.90],
+            out_of_bounds: [0.60, 0.01, 0.01, 0.45],
             background: [0.98, 0.98, 0.98, 1.00],
         }
     }

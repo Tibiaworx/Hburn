@@ -12,7 +12,7 @@ toolpaths, and stream them to the machine with live feedback.
 > and a working stop. Line mode only — fills, raster engraving and the design tools are
 > still ahead.
 >
-> No laser required to try it: **Simulator** in the console attaches a built-in GRBL 1.1
+> No laser required to try it: **Simulator** in the Control panel attaches a built-in GRBL 1.1
 > emulator that runs the whole workflow.
 
 Runs on Linux, Windows and macOS from one codebase. Linux ships as an
@@ -76,7 +76,7 @@ sudo setfacl -m u:$USER:rw /dev/ttyUSB0   # until the device is replugged
 ```
 
 GRBL boards enumerate as `/dev/ttyUSB*` (CH340, FTDI) or `/dev/ttyACM*` (native
-USB, e.g. an Arduino Uno clone). The console lists USB adapters first, so the
+USB, e.g. an Arduino Uno clone). The Control panel lists USB adapters first, so the
 machine is usually already selected when the panel opens. Legacy `/dev/ttyS*`
 nodes that the kernel never probed are hidden — Linux registers 32 of them
 whether the hardware exists or not, and an unfiltered list buries the real port.
@@ -142,7 +142,7 @@ cargo run -p hburn-app -- drawing.svg
    Nothing outputs until you opt it in, so an imported file can't reach the laser by accident.
 3. **Job ▸ Generate** — builds the toolpath and posts it to G-code. The canvas switches to
    preview: cuts in layer colour, travel moves in red. Drag *Scrub* to step through it.
-4. **Console ▸ Simulator** — attaches the built-in GRBL 1.1 emulator.
+4. **Control ▸ Simulator** — attaches the built-in GRBL 1.1 emulator.
 5. **Job ▸ Run** — streams the program with live progress.
 
 **Save G-code…** writes the program out if you'd rather send it with something else.

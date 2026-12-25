@@ -9,25 +9,19 @@
 //!
 //! Listing them in one place and checking at startup turns that from something
 //! spotted in a screenshot into something reported the moment it is introduced.
-//! Purely geometric icons are drawn rather than typeset (see the align buttons),
-//! so this list is only for glyphs used as *text*.
+//! Icons are drawn rather than typeset (see [`crate::icons`]), so this list is
+//! only for characters used as *text*.
 
 /// Characters used in UI strings, with where they appear.
 ///
 /// Add to this list whenever a non-ASCII character enters a label — the test at
 /// the bottom of this file is what makes the list worth keeping.
 pub const USED: &[(char, &str)] = &[
-    ('−', "minus sign in jog buttons"),
     ('×', "bed dimensions in the status bar"),
     ('—', "em dash in status messages"),
-    ('⌖', "home button in the jog pad"),
-    ('⏷', "expanded layer disclosure"),
-    (
-        '⏵',
-        "collapsed layer disclosure, and the Run/Resume buttons",
-    ),
-    ('⏸', "Pause button"),
-    ('⏹', "Stop button"),
+    ('…', "menu items that open a dialog"),
+    ('·', "layer summaries"),
+    ('°', "angles"),
 ];
 
 /// Log any character the font cannot draw.
