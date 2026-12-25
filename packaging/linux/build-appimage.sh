@@ -54,7 +54,7 @@ install -m644 "${HERE}/hburn.appdata.xml" "${APPDIR}/usr/share/metainfo/hburn.ap
 
 # appimagetool wants the desktop file and icon at the AppDir root as well.
 cp "${APPDIR}/usr/share/applications/hburn.desktop" "${APPDIR}/hburn.desktop"
-install -m644 "${ROOT}/icons/burn.png" \
+install -m644 "${ROOT}/icons/hburn.png" \
     "${APPDIR}/usr/share/icons/hicolor/256x256/apps/hburn.png"
 cp "${APPDIR}/usr/share/icons/hicolor/256x256/apps/hburn.png" "${APPDIR}/hburn.png"
 # Some desktops look for .DirIcon instead of reading the desktop file.

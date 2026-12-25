@@ -1,5 +1,6 @@
 //! The Cuts & Layers panel: which layers burn, and how.
 
+use crate::icons::{Icon, IconButton};
 use hburn_doc::{DitherMode, Document, LayerMode};
 
 /// Layer modes offered in the dropdown, in LightBurn's order.
@@ -95,7 +96,17 @@ impl LayersPanel {
                     has_z_axis,
                 };
                 for index in used {
-                    changed |= self.layer_row(ui, doc, index, &context, actions);
+                    // A card each, so an expanded layer's settings visibly
+                    // belong to it and not to the row underneath.
+                    egui::Frame::new()
+                        .fill(ui.visuals().faint_bg_color)
+                        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+                        .corner_radius(6)
+                        .inner_margin(egui::Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            changed |= self.layer_row(ui, doc, index, &context, actions);
+                        });
                 }
             });
 
@@ -126,8 +137,13 @@ impl LayersPanel {
         // an expanded layer with no way to close it.
         ui.horizontal_wrapped(|ui| {
             let expanded = self.selected == Some(index);
+            let icon = if expanded {
+                Icon::ChevronDown
+            } else {
+                Icon::ChevronRight
+            };
             if ui
-                .button(if expanded { "⏷" } else { "⏵" })
+                .add(IconButton::square(icon, "Cut settings", 24.0).quiet())
                 .on_hover_text(if expanded {
                     "Hide cut settings"
                 } else {
@@ -213,7 +229,6 @@ impl LayersPanel {
             changed |= Self::image_editor(ui, doc, index);
         }
 
-        ui.separator();
         changed
     }
 
@@ -239,7 +254,7 @@ impl LayersPanel {
             ui.label("Material");
 
             egui::ComboBox::from_id_salt(("hburn-material", index))
-                .width(190.0)
+                .width(140.0)
                 .selected_text(match (applied, materials.is_empty()) {
                     (Some(name), _) => name.to_string(),
                     (None, true) => "None saved".to_string(),
@@ -291,7 +306,10 @@ impl LayersPanel {
             // Deleting the one that is showing, rather than a second copy of
             // the whole list inside the dropdown.
             if ui
-                .add_enabled(applied.is_some(), egui::Button::new("Delete"))
+                .add_enabled(
+                    applied.is_some(),
+                    IconButton::square(Icon::Trash, "Delete material", 24.0),
+                )
                 .on_hover_text(match applied {
                     Some(name) => format!("Remove {name} from the library"),
                     None => "Load a material first".to_string(),
@@ -306,14 +324,14 @@ impl LayersPanel {
 
             ui.add(
                 egui::TextEdit::singleline(&mut self.new_material)
-                    .desired_width(130.0)
+                    .desired_width(100.0)
                     .hint_text("Save as…"),
             );
 
             let name = self.new_material.trim().to_string();
             let exists = materials.get(&name).is_some();
             if ui
-                .add_enabled(!name.is_empty(), egui::Button::new("Save"))
+                .add_enabled(!name.is_empty(), IconButton::new(Icon::Save, "Save"))
                 .on_hover_text(if exists {
                     "Replace the saved settings under this name"
                 } else {
@@ -490,7 +508,7 @@ impl LayersPanel {
                              on the material's surface first, then press Set Z \
                              zero in the console.",
                         )
-                        .on_disabled_hover_text("Enable Machine ▸ Z axis fitted to use this.")
+                        .on_disabled_hover_text("Enable Machine > Z axis fitted to use this.")
                         .changed();
                 });
                 ui.end_row();
@@ -517,7 +535,7 @@ impl LayersPanel {
                         .on_disabled_hover_text(if has_z_axis {
                             "Only applies with more than one pass."
                         } else {
-                            "Enable Machine ▸ Z axis fitted to use this."
+                            "Enable Machine > Z axis fitted to use this."
                         })
                         .changed();
                 });

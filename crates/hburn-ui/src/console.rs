@@ -1,6 +1,8 @@
 //! Machine console: connection, raw command entry, jogging and scrollback.
 
 use crate::device_worker::{DeviceCommand, DeviceEvent, DeviceHandle};
+use crate::icons::{Icon, IconButton};
+use crate::theme::{self, PRIMARY_FILL, Palette, STOP_FILL};
 use hburn_device::{Dialect, Grbl11, MachineState, MachineStatus, Response};
 
 /// Where a console line came from, which drives its colour.
@@ -40,6 +42,12 @@ const JOG_STEPS: [f64; 4] = [0.1, 1.0, 10.0, 100.0];
 /// leaves a stationary beam burning into the bed.
 const FIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Side of a key in the jog pad, in points.
+const JOG_KEY_PX: f32 = 32.0;
+
+/// Narrowest panel that fits the jog pad, Z and origin controls side by side.
+const JOG_ROW_PX: f32 = 400.0;
+
 pub struct Console {
     lines: Vec<ConsoleLine>,
     input: String,
@@ -69,10 +77,12 @@ pub struct Console {
     /// `Some` is the single source of truth for "the laser is emitting", so the
     /// off command is sent exactly once and the timeout has something to measure.
     firing_since: Option<std::time::Instant>,
+    /// The press now under way has already fired and been cut off.
+    ///
+    /// Without this, a button still held when the safety timeout stops the beam
+    /// would start it again on the very next frame.
+    fire_spent: bool,
     connected: bool,
-    /// Set when new lines arrive, so the view only auto-scrolls then and the
-    /// user can scroll back through history without being yanked to the bottom.
-    scroll_to_bottom: bool,
 }
 
 impl Default for Console {
@@ -92,8 +102,8 @@ impl Default for Console {
             jog_feed_z: 300.0,
             fire_power: 0.01,
             firing_since: None,
+            fire_spent: false,
             connected: false,
-            scroll_to_bottom: false,
         }
     }
 }
@@ -124,7 +134,6 @@ impl Console {
             // which would make every append an O(n) shift.
             self.lines.drain(..MAX_SCROLLBACK / 4);
         }
-        self.scroll_to_bottom = true;
     }
 
     /// Fold a device event into the console's scrollback.
@@ -201,8 +210,8 @@ impl Console {
         }
     }
 
-    /// Draw the panel.
-    pub fn ui(
+    /// Draw the controls: connection, position, jogging and the test beam.
+    pub fn control_ui(
         &mut self,
         ui: &mut egui::Ui,
         device: &DeviceHandle,
@@ -211,13 +220,26 @@ impl Console {
         job_running: bool,
     ) {
         self.connection_bar(ui, device);
-        ui.separator();
         self.status_readout(ui, status);
-        ui.separator();
+        theme::section(ui, "Move");
         self.jog_controls(ui, device, status, has_z_axis, job_running);
-        ui.separator();
-        self.fire_controls(ui, device, status, job_running);
-        ui.separator();
+        theme::section(ui, "Test beam");
+        // A fixed id, rather than one derived from what was drawn before it.
+        // egui numbers widgets in order, so a line appearing further up this
+        // panel while the button is held would give it a new identity, lose the
+        // press, and with it the release that turns the beam off.
+        ui.scope_builder(
+            egui::UiBuilder::new().id(egui::Id::new("hburn-test-beam")),
+            |ui| self.fire_controls(ui, device, status, job_running),
+        );
+    }
+
+    /// Draw the log and the command line.
+    ///
+    /// Apart from the controls, under the canvas, because this is where every
+    /// error in the program is reported. Sharing a panel with the jog pad left
+    /// it two lines tall on a small screen.
+    pub fn log_ui(&mut self, ui: &mut egui::Ui, device: &DeviceHandle, job_running: bool) {
         self.scrollback(ui);
         self.command_entry(ui, device, job_running);
     }
@@ -226,7 +248,7 @@ impl Console {
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(!self.connected, |ui| {
                 egui::ComboBox::from_id_salt("hburn-port")
-                    .width(120.0)
+                    .width(112.0)
                     .selected_text(self.selected_port.as_deref().unwrap_or("no port"))
                     .show_ui(ui, |ui| {
                         for port in &self.ports {
@@ -235,7 +257,7 @@ impl Console {
                     });
 
                 egui::ComboBox::from_id_salt("hburn-baud")
-                    .width(80.0)
+                    .width(64.0)
                     .selected_text(self.baud.to_string())
                     .show_ui(ui, |ui| {
                         for baud in BAUD_RATES {
@@ -243,7 +265,11 @@ impl Console {
                         }
                     });
 
-                if ui.button("Refresh").clicked() {
+                if ui
+                    .add(IconButton::square(Icon::Refresh, "Refresh ports", 24.0))
+                    .on_hover_text("Look for serial ports again")
+                    .clicked()
+                {
                     self.ports = hburn_device::list_ports();
                     if self.selected_port.is_none() {
                         self.selected_port = self.ports.first().cloned();
@@ -252,13 +278,23 @@ impl Console {
             });
 
             if self.connected {
-                if ui.button("Disconnect").clicked() {
+                if ui
+                    .add(IconButton::new(Icon::Disconnect, "Disconnect"))
+                    .clicked()
+                {
                     device.send(DeviceCommand::Disconnect);
                 }
             } else {
                 let can_connect = self.selected_port.is_some();
                 if ui
-                    .add_enabled(can_connect, egui::Button::new("Connect"))
+                    .add_enabled(can_connect, {
+                        let button = IconButton::new(Icon::Connect, "Connect");
+                        if can_connect {
+                            button.filled(PRIMARY_FILL)
+                        } else {
+                            button
+                        }
+                    })
                     .clicked()
                     && let Some(port) = self.selected_port.clone()
                 {
@@ -268,7 +304,7 @@ impl Console {
                     });
                 }
                 if ui
-                    .button("Simulator")
+                    .add(IconButton::new(Icon::Simulator, "Simulator"))
                     .on_hover_text(
                         "Attach an in-process GRBL 1.1 emulator. \
                          Lets you exercise the whole application with no hardware connected.",
@@ -281,37 +317,42 @@ impl Console {
         });
     }
 
+    /// State and position, set like the readout on a machine tool.
+    ///
+    /// Drawn whether or not anything is attached, with dashes when it is not:
+    /// a panel that grows a line on connecting moves every control below it.
     fn status_readout(&self, ui: &mut egui::Ui, status: Option<&MachineStatus>) {
-        let Some(status) = status else {
-            ui.weak("no status");
-            return;
-        };
+        let palette = Palette::of(ui);
+        let state = status.map_or(MachineState::Disconnected, |s| s.state);
 
-        ui.horizontal_wrapped(|ui| {
-            let (label, color) = match status.state {
-                MachineState::Idle => ("IDLE", egui::Color32::from_rgb(120, 200, 120)),
-                MachineState::Run => ("RUN", egui::Color32::from_rgb(120, 180, 240)),
-                MachineState::Jog => ("JOG", egui::Color32::from_rgb(120, 180, 240)),
-                MachineState::Home => ("HOME", egui::Color32::from_rgb(120, 180, 240)),
-                MachineState::Hold => ("HOLD", egui::Color32::from_rgb(240, 200, 100)),
-                MachineState::Door => ("DOOR", egui::Color32::from_rgb(240, 140, 80)),
-                MachineState::Alarm => ("ALARM", egui::Color32::from_rgb(240, 100, 100)),
-                MachineState::Check => ("CHECK", egui::Color32::from_rgb(180, 160, 220)),
-                MachineState::Sleep => ("SLEEP", egui::Color32::GRAY),
-                MachineState::Connecting => ("...", egui::Color32::GRAY),
-                MachineState::Disconnected | MachineState::Unknown => ("—", egui::Color32::GRAY),
-            };
-            ui.colored_label(color, egui::RichText::new(label).strong());
+        egui::Frame::new()
+            .fill(palette.well)
+            .corner_radius(6)
+            .inner_margin(egui::Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    let (label, color) = theme::machine_state(state, palette);
+                    theme::chip(ui, label, color);
 
-            let p = status.work_position();
-            ui.monospace(format!("X {:>9.3}", p.x));
-            ui.monospace(format!("Y {:>9.3}", p.y));
-            ui.monospace(format!("Z {:>9.3}", p.z));
-        });
+                    let position = status.map(MachineStatus::work_position);
+                    for (axis, value) in [
+                        ("X", position.map(|p| p.x)),
+                        ("Y", position.map(|p| p.y)),
+                        ("Z", position.map(|p| p.z)),
+                    ] {
+                        ui.add_space(4.0);
+                        ui.weak(axis);
+                        let text = value.map_or_else(|| "    —   ".into(), |v| format!("{v:>8.3}"));
+                        ui.label(egui::RichText::new(text).monospace().size(14.5).strong());
+                    }
+                });
+            });
 
-        if status.state == MachineState::Alarm {
-            ui.colored_label(
-                egui::Color32::from_rgb(240, 100, 100),
+        if state == MachineState::Alarm {
+            theme::notice(
+                ui,
+                palette.danger,
                 "Machine is in alarm. Home ($H) or unlock ($X) before continuing.",
             );
         }
@@ -337,7 +378,9 @@ impl Console {
             for step in JOG_STEPS {
                 ui.selectable_value(&mut self.jog_step, step, format!("{step}"));
             }
-            ui.label("mm  Feed");
+            ui.weak("mm");
+            ui.add_space(6.0);
+            ui.label("Feed");
             ui.add(
                 egui::DragValue::new(&mut self.jog_feed)
                     .range(1.0..=20_000.0)
@@ -347,139 +390,35 @@ impl Console {
         });
 
         ui.add_enabled_ui(can_jog, |ui| {
-            // A 3x3 pad: blank, +Y, blank / -X, home, +X / blank, -Y, blank.
-            egui::Grid::new("hburn-jog-pad")
-                .spacing([4.0, 4.0])
-                .show(ui, |ui| {
-                    ui.label("");
-                    if ui.button("Y+").clicked() {
-                        self.jog(device, 0.0, self.jog_step);
-                    }
-                    ui.label("");
-                    ui.end_row();
-
-                    if ui.button("X−").clicked() {
-                        self.jog(device, -self.jog_step, 0.0);
-                    }
-                    if ui.button("⌖").on_hover_text("Home ($H)").clicked() {
-                        device.send(DeviceCommand::Send("$H".into()));
-                    }
-                    if ui.button("X+").clicked() {
-                        self.jog(device, self.jog_step, 0.0);
-                    }
-                    ui.end_row();
-
-                    ui.label("");
-                    if ui.button("Y−").clicked() {
-                        self.jog(device, 0.0, -self.jog_step);
-                    }
-                    ui.label("");
-                    ui.end_row();
+            // Side by side while there is room, so the log keeps the height;
+            // stacked when the panel has been dragged narrow.
+            if ui.available_width() >= JOG_ROW_PX {
+                ui.horizontal_top(|ui| {
+                    self.jog_pad(ui, device);
+                    ui.add_space(8.0);
+                    ui.vertical(|ui| self.z_controls(ui, device, has_z_axis));
+                    ui.add_space(8.0);
+                    ui.vertical(|ui| Self::origin_controls(ui, device));
                 });
-
-            // Shown greyed rather than hidden, matching the Z rows in Cuts &
-            // Layers and the rest of the app. Hiding it meant a machine that
-            // has a Z axis showed no Z controls and no hint that any existed,
-            // so the feature read as missing rather than as switched off.
-            ui.add_space(4.0);
-            ui.add_enabled_ui(has_z_axis, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Z")
-                        .on_disabled_hover_text("Enable Machine ▸ Z axis fitted to jog Z.");
-                    if ui
-                        .button("Z+")
-                        .on_hover_text("Raise the head — usually away from the work")
-                        .clicked()
-                    {
-                        self.jog_z(device, self.jog_step_z);
-                    }
-                    if ui
-                        .button("Z−")
-                        .on_hover_text("Lower the head — usually towards the work")
-                        .clicked()
-                    {
-                        self.jog_z(device, -self.jog_step_z);
-                    }
-                    ui.add(
-                        egui::DragValue::new(&mut self.jog_step_z)
-                            .range(0.01..=25.0)
-                            .speed(0.05)
-                            .max_decimals(3)
-                            .suffix(" mm"),
-                    )
-                    .on_hover_text("Z step. Focus is set in fractions of a millimetre.");
-                    ui.add(
-                        egui::DragValue::new(&mut self.jog_feed_z)
-                            .range(1.0..=5000.0)
-                            .speed(10.0)
-                            .suffix(" mm/min"),
-                    )
-                    .on_hover_text(
-                        "Z feed rate, kept separate from X/Y: a Z screw is geared \
-                         far lower than the gantry and will stall at a rate that \
-                         crosses the bed comfortably.",
-                    );
-                    // Separate from Set origin: X/Y zero moves with every piece
-                    // of material, focus only when the thickness changes.
-                    if ui
-                        .button("Set Z zero")
-                        .on_hover_text(
-                            "Make the current height Z0 (G10 L20 P0). Press it with \
-                             the laser in focus on the material: every layer's Z \
-                             offset is measured from here. Stored by the \
-                             controller; X and Y are left alone.",
-                        )
-                        .clicked()
-                    {
-                        device.send(DeviceCommand::Send(SET_Z_ZERO.into()));
-                    }
-                });
-            });
-
-            ui.horizontal_wrapped(|ui| {
-                // The other half of "start from user origin": jog the head to
-                // the corner of the material, press this, and every job posted
-                // in that mode lands there.
-                if ui
-                    .button("Set origin")
-                    .on_hover_text(
-                        "Make the current position X0 Y0 (G10 L20 P0). Stored by \
-                         the controller, so it survives a reset and applies to \
-                         every job set to start from the user origin.",
-                    )
-                    .clicked()
-                {
-                    device.send(DeviceCommand::Send("G10 L20 P0 X0 Y0".into()));
-                }
-                if ui
-                    .button("Go to origin")
-                    .on_hover_text("Rapid to X0 Y0 with the laser off (G0)")
-                    .clicked()
-                {
-                    device.send(DeviceCommand::Send("G0 X0 Y0".into()));
-                }
-                if ui
-                    .button("Clear offset")
-                    .on_hover_text(
-                        "Discard the stored origin (G10 L20 P0 back to machine \
-                         zero, then G92.1). Coordinates return to being measured \
-                         from the homing switches.",
-                    )
-                    .clicked()
-                {
-                    device.send(DeviceCommand::Send("G10 L2 P0 X0 Y0".into()));
-                    device.send(DeviceCommand::Send("G92.1".into()));
-                }
-            });
+            } else {
+                self.jog_pad(ui, device);
+                self.z_controls(ui, device, has_z_axis);
+                ui.horizontal_wrapped(|ui| Self::origin_controls(ui, device));
+            }
         });
 
+        ui.add_space(2.0);
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(self.connected, |ui| {
-                if ui.button("Hold").on_hover_text("Feed hold (!)").clicked() {
+                if ui
+                    .add(IconButton::new(Icon::Pause, "Hold"))
+                    .on_hover_text("Feed hold (!)")
+                    .clicked()
+                {
                     device.send(DeviceCommand::Realtime(Grbl11.feed_hold_byte()));
                 }
                 if ui
-                    .button("Resume")
+                    .add(IconButton::new(Icon::Play, "Resume"))
                     .on_hover_text("Cycle start (~)")
                     .clicked()
                 {
@@ -493,19 +432,172 @@ impl Console {
                     device.send(DeviceCommand::Realtime(Grbl11.jog_cancel_byte()));
                 }
                 if ui
-                    .button(
-                        egui::RichText::new("Reset").color(egui::Color32::from_rgb(240, 120, 120)),
-                    )
+                    .add(IconButton::new(Icon::Power, "Reset").ink(Palette::of(ui).danger))
                     .on_hover_text("Soft reset (Ctrl-X). Aborts any running job.")
                     .clicked()
                 {
                     device.send(DeviceCommand::Realtime(Grbl11.soft_reset_byte()));
                 }
-                if state == MachineState::Alarm && ui.button("Unlock ($X)").clicked() {
+                if state == MachineState::Alarm
+                    && ui
+                        .add(IconButton::new(Icon::Unlock, "Unlock ($X)"))
+                        .clicked()
+                {
                     device.send(DeviceCommand::Send("$X".into()));
                 }
             });
         });
+    }
+
+    /// A 3x3 pad: blank, +Y, blank / -X, home, +X / blank, -Y, blank.
+    fn jog_pad(&self, ui: &mut egui::Ui, device: &DeviceHandle) {
+        let step = self.jog_step;
+        let key = |ui: &mut egui::Ui, icon, name: &str| {
+            ui.add(IconButton::square(icon, name, JOG_KEY_PX))
+                .on_hover_text(name)
+                .clicked()
+        };
+
+        egui::Grid::new("hburn-jog-pad")
+            .spacing([4.0, 4.0])
+            .min_col_width(JOG_KEY_PX)
+            .show(ui, |ui| {
+                ui.label("");
+                if key(ui, Icon::Up, &format!("Y+ {step} mm")) {
+                    self.jog(device, 0.0, step);
+                }
+                ui.label("");
+                ui.end_row();
+
+                if key(ui, Icon::Left, &format!("X− {step} mm")) {
+                    self.jog(device, -step, 0.0);
+                }
+                if key(ui, Icon::Home, "Home ($H)") {
+                    device.send(DeviceCommand::Send("$H".into()));
+                }
+                if key(ui, Icon::Right, &format!("X+ {step} mm")) {
+                    self.jog(device, step, 0.0);
+                }
+                ui.end_row();
+
+                ui.label("");
+                if key(ui, Icon::Down, &format!("Y− {step} mm")) {
+                    self.jog(device, 0.0, -step);
+                }
+                ui.label("");
+                ui.end_row();
+            });
+    }
+
+    /// Raise, lower and zero the head.
+    ///
+    /// Shown greyed rather than hidden, matching the Z rows in Cuts & Layers
+    /// and the rest of the app. Hiding it meant a machine that has a Z axis
+    /// showed no Z controls and no hint that any existed, so the feature read
+    /// as missing rather than as switched off.
+    fn z_controls(&mut self, ui: &mut egui::Ui, device: &DeviceHandle, has_z_axis: bool) {
+        const OFF: &str = "Enable Machine > Z axis fitted to use the Z controls.";
+
+        ui.add_enabled_ui(has_z_axis, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.horizontal(|ui| {
+                if ui
+                    .add(IconButton::square(Icon::ZUp, "Z up", JOG_KEY_PX))
+                    .on_hover_text("Z+ — raise the head, usually away from the work")
+                    .on_disabled_hover_text(OFF)
+                    .clicked()
+                {
+                    self.jog_z(device, self.jog_step_z);
+                }
+                ui.add(
+                    egui::DragValue::new(&mut self.jog_step_z)
+                        .range(0.01..=25.0)
+                        .speed(0.05)
+                        .max_decimals(3)
+                        .suffix(" mm"),
+                )
+                .on_hover_text("Z step. Focus is set in fractions of a millimetre.");
+            });
+            ui.horizontal(|ui| {
+                if ui
+                    .add(IconButton::square(Icon::ZDown, "Z down", JOG_KEY_PX))
+                    .on_hover_text("Z− — lower the head, usually towards the work")
+                    .on_disabled_hover_text(OFF)
+                    .clicked()
+                {
+                    self.jog_z(device, -self.jog_step_z);
+                }
+                ui.add(
+                    egui::DragValue::new(&mut self.jog_feed_z)
+                        .range(1.0..=5000.0)
+                        .speed(10.0)
+                        .suffix(" mm/min"),
+                )
+                .on_hover_text(
+                    "Z feed rate, kept separate from X/Y: a Z screw is geared \
+                     far lower than the gantry and will stall at a rate that \
+                     crosses the bed comfortably.",
+                );
+            });
+            // Separate from Set origin: X/Y zero moves with every piece
+            // of material, focus only when the thickness changes.
+            if ui
+                .add(
+                    IconButton::new(Icon::SetFocus, "Set Z zero")
+                        .min_size(egui::vec2(0.0, JOG_KEY_PX)),
+                )
+                .on_hover_text(
+                    "Make the current height Z0 (G10 L20 P0). Press it with \
+                     the laser in focus on the material: every layer's Z \
+                     offset is measured from here. Stored by the \
+                     controller; X and Y are left alone.",
+                )
+                .on_disabled_hover_text(OFF)
+                .clicked()
+            {
+                device.send(DeviceCommand::Send(SET_Z_ZERO.into()));
+            }
+        });
+    }
+
+    /// Choose where X0 Y0 is.
+    fn origin_controls(ui: &mut egui::Ui, device: &DeviceHandle) {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        let size = egui::vec2(122.0, JOG_KEY_PX);
+
+        // The other half of "start from user origin": jog the head to
+        // the corner of the material, press this, and every job posted
+        // in that mode lands there.
+        if ui
+            .add(IconButton::new(Icon::SetOrigin, "Set origin").min_size(size))
+            .on_hover_text(
+                "Make the current position X0 Y0 (G10 L20 P0). Stored by \
+                 the controller, so it survives a reset and applies to \
+                 every job set to start from the user origin.",
+            )
+            .clicked()
+        {
+            device.send(DeviceCommand::Send("G10 L20 P0 X0 Y0".into()));
+        }
+        if ui
+            .add(IconButton::new(Icon::GoToOrigin, "Go to origin").min_size(size))
+            .on_hover_text("Rapid to X0 Y0 with the laser off (G0)")
+            .clicked()
+        {
+            device.send(DeviceCommand::Send("G0 X0 Y0".into()));
+        }
+        if ui
+            .add(IconButton::new(Icon::ClearOrigin, "Clear offset").min_size(size))
+            .on_hover_text(
+                "Discard the stored origin (G10 L20 P0 back to machine \
+                 zero, then G92.1). Coordinates return to being measured \
+                 from the homing switches.",
+            )
+            .clicked()
+        {
+            device.send(DeviceCommand::Send("G10 L2 P0 X0 Y0".into()));
+            device.send(DeviceCommand::Send("G92.1".into()));
+        }
     }
 
     /// The test beam: hold to fire, release to stop.
@@ -530,46 +622,50 @@ impl Console {
         let can_fire = self.connected && !job_running && state.can_start_job();
 
         ui.horizontal_wrapped(|ui| {
-            // The label must not change with the firing state. egui derives a
-            // widget's id from its text, so a button that relabels itself on
-            // press takes a *new* id mid-gesture, loses the pointer grab, and
-            // stops reporting as held — which for hold-to-fire means the beam
-            // latches on with no release ever arriving. State is shown by fill
-            // colour and the label beside it, neither of which touch the id.
+            // The label stays the same whatever the firing state, and so does
+            // everything before it in the row: a button whose identity changes
+            // under the pointer stops reporting as held, and for hold-to-fire
+            // that means the beam latches on with no release ever arriving.
+            // State is shown by fill and by the words after it.
             let firing = self.firing_since.is_some();
+            let button = IconButton::new(Icon::Beam, "Hold to fire")
+                .min_size(egui::vec2(130.0, JOG_KEY_PX))
+                .holdable();
             let button = ui.add_enabled(
                 can_fire,
-                egui::Button::new(egui::RichText::new("☀  Hold to fire").strong().color(
-                    if firing {
-                        egui::Color32::WHITE
-                    } else {
-                        ui.visuals().widgets.inactive.fg_stroke.color
-                    },
-                ))
-                .fill(if firing {
-                    egui::Color32::from_rgb(168, 46, 46)
+                if firing {
+                    button.filled(STOP_FILL)
                 } else {
-                    ui.visuals().widgets.inactive.weak_bg_fill
-                }),
+                    button
+                },
             );
 
             // Held, not toggled. A toggle can be left on by walking away; a
-            // button that stops when you let go cannot.
-            let held = button.is_pointer_button_down_on();
+            // button that stops when you let go cannot. Sliding off the button
+            // counts as letting go.
+            let down = button.is_pointer_button_down_on();
+            let held = down && button.contains_pointer();
             let expired = self
                 .firing_since
                 .is_some_and(|since| since.elapsed() > FIRE_TIMEOUT);
 
-            if held && can_fire && self.firing_since.is_none() {
-                self.start_firing(device);
-            } else if (!held || !can_fire || expired) && self.firing_since.is_some() {
-                self.stop_firing(device);
-                if expired {
-                    self.push(
-                        LineKind::Notice,
-                        "test beam stopped: held longer than the safety timeout",
-                    );
+            if self.firing_since.is_some() {
+                if !held || !can_fire || expired {
+                    self.stop_firing(device);
+                    self.fire_spent = true;
+                    if expired {
+                        self.push(
+                            LineKind::Notice,
+                            "test beam stopped: held longer than the safety timeout",
+                        );
+                    }
                 }
+            } else if held && can_fire && !self.fire_spent {
+                self.start_firing(device);
+            }
+            // One press, one burst: only letting go arms it again.
+            if !down {
+                self.fire_spent = false;
             }
 
             let mut percent = self.fire_power * 100.0;
@@ -593,10 +689,7 @@ impl Console {
             }
 
             if self.firing_since.is_some() {
-                ui.colored_label(
-                    egui::Color32::from_rgb(240, 140, 100),
-                    "beam on — eye protection",
-                );
+                ui.colored_label(Palette::of(ui).danger, "beam on — eye protection");
             }
         });
 
@@ -659,19 +752,22 @@ impl Console {
         device.send(DeviceCommand::Send(cmd));
     }
 
-    fn scrollback(&mut self, ui: &mut egui::Ui) {
-        let take_focus = std::mem::take(&mut self.scroll_to_bottom);
+    fn scrollback(&self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
-            .stick_to_bottom(take_focus)
-            .max_height(ui.available_height() - 32.0)
+            // Follows new lines only while already at the end, so scrolling back
+            // through history is not undone by the next one to arrive.
+            .stick_to_bottom(true)
+            .max_height((ui.available_height() - 32.0).max(20.0))
             .show(ui, |ui| {
+                let palette = Palette::of(ui);
+                ui.spacing_mut().item_spacing.y = 2.0;
                 for line in &self.lines {
                     let color = match line.kind {
-                        LineKind::Sent => egui::Color32::from_rgb(140, 170, 220),
+                        LineKind::Sent => palette.busy,
                         LineKind::Received => ui.visuals().text_color(),
-                        LineKind::Error => egui::Color32::from_rgb(240, 110, 110),
-                        LineKind::Notice => egui::Color32::from_rgb(160, 200, 150),
+                        LineKind::Error => palette.danger,
+                        LineKind::Notice => palette.ok,
                     };
                     ui.colored_label(color, egui::RichText::new(&line.text).monospace());
                 }
@@ -790,6 +886,126 @@ mod tests {
         ] {
             assert!(!accepts_manual_moves(state, false), "{state:?}");
         }
+    }
+
+    /// Drives the test-beam row in a window of its own, with a fake pointer.
+    struct BeamRig {
+        ctx: egui::Context,
+        console: Console,
+        device: DeviceHandle,
+        time: f64,
+    }
+
+    impl BeamRig {
+        const ON: egui::Pos2 = egui::pos2(40.0, 24.0);
+        const OFF: egui::Pos2 = egui::pos2(40.0, 200.0);
+
+        fn new() -> Self {
+            let console = Console {
+                connected: true,
+                ..Console::default()
+            };
+            let mut rig = Self {
+                ctx: egui::Context::default(),
+                console,
+                device: DeviceHandle::spawn(),
+                time: 0.0,
+            };
+            // Widgets are hit-tested against the previous frame.
+            rig.frame(vec![]);
+            rig.frame(vec![egui::Event::PointerMoved(Self::ON)]);
+            rig
+        }
+
+        /// One frame, 50 ms after the last. Returns whether the beam is on.
+        fn frame(&mut self, events: Vec<egui::Event>) -> bool {
+            self.time += 0.05;
+            let status = MachineStatus {
+                state: MachineState::Idle,
+                ..Default::default()
+            };
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 300.0),
+                )),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let (console, device) = (&mut self.console, &self.device);
+            let _ = self.ctx.run_ui(input, |ui| {
+                console.fire_controls(ui, device, Some(&status), false);
+            });
+            self.console.firing_since.is_some()
+        }
+
+        fn button(&mut self, pressed: bool) -> bool {
+            self.frame(vec![egui::Event::PointerButton {
+                pos: Self::ON,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }])
+        }
+
+        fn hold(&mut self, frames: u32) -> bool {
+            (0..frames).all(|_| self.frame(vec![]))
+        }
+    }
+
+    #[test]
+    fn the_test_beam_stays_on_for_as_long_as_it_is_held() {
+        // egui gives up on a press as a click after 0.8 s, and the beam went
+        // off with it — too short to set focus by.
+        let mut rig = BeamRig::new();
+        rig.button(true);
+        assert!(rig.hold(60), "beam dropped out during a three-second hold");
+
+        // A hand resting on a mouse is not perfectly still.
+        rig.frame(vec![egui::Event::PointerMoved(
+            BeamRig::ON + egui::vec2(9.0, 0.0),
+        )]);
+        assert!(rig.hold(5), "beam dropped out when the pointer drifted");
+
+        assert!(!rig.button(false), "beam stayed on after release");
+        assert!(!rig.hold(1));
+    }
+
+    #[test]
+    fn sliding_off_the_button_stops_the_test_beam() {
+        let mut rig = BeamRig::new();
+        rig.button(true);
+        assert!(rig.hold(2));
+
+        rig.frame(vec![egui::Event::PointerMoved(BeamRig::OFF)]);
+        assert!(!rig.frame(vec![]), "beam on with the pointer elsewhere");
+        // Coming back without letting go must not relight it.
+        rig.frame(vec![egui::Event::PointerMoved(BeamRig::ON)]);
+        assert!(!rig.frame(vec![]) && !rig.frame(vec![]));
+    }
+
+    #[test]
+    fn the_safety_timeout_is_not_undone_by_still_holding() {
+        let mut rig = BeamRig::new();
+        rig.button(true);
+        assert!(rig.hold(2));
+
+        rig.console.firing_since =
+            std::time::Instant::now().checked_sub(FIRE_TIMEOUT + std::time::Duration::from_secs(1));
+        assert!(
+            rig.console.firing_since.is_some(),
+            "clock too young to test"
+        );
+        assert!(!rig.frame(vec![]), "timeout did not stop the beam");
+        for _ in 0..10 {
+            assert!(!rig.frame(vec![]), "beam relit while still held");
+        }
+
+        // A fresh press works as usual.
+        rig.button(false);
+        rig.button(true);
+        assert!(rig.hold(2));
     }
 
     #[test]

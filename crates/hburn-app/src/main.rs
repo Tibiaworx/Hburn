@@ -11,7 +11,7 @@ use anyhow::Context as _;
 /// Rasterized at startup rather than shipped as a pre-rendered PNG, so the
 /// drawing stays the single source of truth and the size can follow whatever
 /// the platform asks for instead of being fixed at export time.
-const ICON_SVG: &[u8] = include_bytes!("../../../icons/HCADicon.svg");
+const ICON_SVG: &[u8] = include_bytes!("../../../icons/hburn.svg");
 
 /// Square edge, in pixels, to rasterize the icon at.
 ///
