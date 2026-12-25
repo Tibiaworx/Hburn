@@ -486,8 +486,9 @@ impl LayersPanel {
                                 .suffix(" mm"),
                         )
                         .on_hover_text(
-                            "Height this layer is cut at, relative to Z zero. Set \
-                             the focal point for the material's surface.",
+                            "Height this layer is cut at, relative to Z zero. Focus \
+                             on the material's surface first, then press Set Z \
+                             zero in the console.",
                         )
                         .on_disabled_hover_text("Enable Machine ▸ Z axis fitted to use this.")
                         .changed();

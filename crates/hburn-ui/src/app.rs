@@ -304,6 +304,7 @@ impl HburnApp {
                 DeviceEvent::JobProgress(progress) => {
                     self.job.progress = Some((**progress).clone());
                 }
+                DeviceEvent::JobRefused(why) => self.job.refused(why),
                 DeviceEvent::Disconnected => {
                     // Otherwise the readout keeps showing the last known
                     // position of a machine that is no longer attached.
@@ -1460,9 +1461,13 @@ impl egui_dock::TabViewer for Viewer<'_> {
                 );
             }
 
-            Tab::Console => self
-                .console
-                .ui(ui, self.device, self.status, self.has_z_axis),
+            Tab::Console => self.console.ui(
+                ui,
+                self.device,
+                self.status,
+                self.has_z_axis,
+                self.job.is_running(),
+            ),
         }
     }
 

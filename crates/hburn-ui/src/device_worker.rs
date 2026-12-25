@@ -29,7 +29,8 @@ pub enum DeviceCommand {
     ConnectMock,
     /// Close the transport.
     Disconnect,
-    /// Queue a G-code line. A newline is appended if absent.
+    /// Queue a G-code line. A newline is appended if absent. Refused while a
+    /// job is running: it would be spliced into the middle of the program.
     Send(String),
     /// Write a real-time byte immediately, ahead of anything queued.
     Realtime(u8),
@@ -59,6 +60,8 @@ pub enum DeviceEvent {
     Status(Box<MachineStatus>),
     /// Job streaming progress.
     JobProgress(Box<JobProgress>),
+    /// A job was not started, and why.
+    JobRefused(String),
     /// Something went wrong; the transport may have been dropped.
     Error(String),
 }
@@ -73,6 +76,15 @@ const STATUS_POLL_INTERVAL: Duration = Duration::from_millis(200);
 /// Idle sleep between transport reads, keeping the thread off a busy-spin while
 /// staying responsive to control bytes.
 const IDLE_SLEEP: Duration = Duration::from_millis(2);
+
+/// How long the controller has to answer the settings check before a job.
+///
+/// A full `$$` listing is about half a kilobyte, so 50 ms on the wire. Running
+/// this long over means it is not listening.
+const SETTINGS_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// GRBL's laser mode setting.
+const LASER_MODE_SETTING: u32 = 32;
 
 /// Called by the device thread whenever it produces an event, to wake a
 /// reactive UI that would otherwise never notice.
@@ -165,6 +177,23 @@ impl EventSink<'_> {
     }
 }
 
+/// A job waiting on the controller's settings before it may start.
+///
+/// The program sends `M4` once per layer and relies on laser mode (`$32=1`) to
+/// turn the beam off for `G0` travels. With it off GRBL still accepts `M4`, as
+/// plain "spindle counter-clockwise", and drags a lit beam between cuts. Asked
+/// before every job rather than once on connecting, because the setting can be
+/// changed at any time.
+struct PendingJob {
+    job: JobStreamer,
+    asked: Instant,
+    /// Whether any setting has arrived. An `ok` before the first one belongs to
+    /// an earlier command, not to this query.
+    answered: bool,
+    /// `None` until the controller reports it.
+    laser_mode: Option<bool>,
+}
+
 /// State owned exclusively by the device thread.
 struct Worker {
     transport: Option<Box<dyn Transport>>,
@@ -175,6 +204,8 @@ struct Worker {
     state: MachineState,
     /// The job currently streaming, if any.
     job: Option<JobStreamer>,
+    /// The job about to stream, once the settings check passes.
+    pending: Option<PendingJob>,
     /// Last progress reported, so unchanged snapshots are not re-sent.
     last_progress: Option<JobProgress>,
 }
@@ -188,6 +219,7 @@ fn run(commands: &Receiver<DeviceCommand>, tx: &Sender<DeviceEvent>, waker: &Wak
         last_poll: Instant::now(),
         state: MachineState::Disconnected,
         job: None,
+        pending: None,
         last_progress: None,
     };
 
@@ -203,11 +235,15 @@ fn run(commands: &Receiver<DeviceCommand>, tx: &Sender<DeviceEvent>, waker: &Wak
                 }
                 Err(TryRecvError::Empty) => break,
                 // UI dropped the handle: shut down.
-                Err(TryRecvError::Disconnected) => return,
+                Err(TryRecvError::Disconnected) => {
+                    worker.halt_running_job(events);
+                    return;
+                }
             }
         }
 
         // 2. Push job lines while the firmware's buffer has room.
+        worker.expire_pending(events);
         let sent = worker.pump_job(events);
 
         // 3. Service the transport.
@@ -238,10 +274,21 @@ impl Worker {
             },
             DeviceCommand::ConnectMock => self.attach(Box::new(MockTransport::new()), events),
             DeviceCommand::Disconnect => {
-                self.transport = None;
-                self.partial.clear();
-                self.state = MachineState::Disconnected;
-                events.emit(DeviceEvent::Disconnected);
+                self.halt_running_job(events);
+                // Already gone if the halt itself found the link dead.
+                if self.transport.is_some() {
+                    self.drop_link(events);
+                }
+            }
+            DeviceCommand::Send(line) if self.is_busy() => {
+                // Refused here and not only greyed out in the UI. A jog would
+                // be rejected mid-motion and take the job down with it; a G10
+                // or G0 would be accepted, moving the origin or the head under
+                // a cut in progress.
+                events.emit(DeviceEvent::Error(format!(
+                    "\"{}\" not sent: a job is running",
+                    line.trim_end()
+                )));
             }
             DeviceCommand::Send(line) => {
                 let mut line = line.trim_end().to_string();
@@ -255,22 +302,39 @@ impl Worker {
             // waits its turn behind buffered motion is not a feed hold.
             DeviceCommand::Realtime(byte) => {
                 self.write_raw(&[byte], events);
+                // Keep the streamer in step with what the byte just did to the
+                // machine. A reset throws away everything in flight, so a job
+                // left alive here would wait forever for those lines — and then
+                // carry on from the middle at the next `ok` from anything.
+                if byte == self.dialect.soft_reset_byte() {
+                    self.cancel_job(events);
+                } else if let Some(job) = self.job.as_mut() {
+                    if byte == self.dialect.feed_hold_byte() {
+                        job.pause();
+                    } else if byte == self.dialect.resume_byte() {
+                        job.resume();
+                    }
+                }
             }
 
             DeviceCommand::RunJob(program) => {
                 if self.transport.is_none() {
-                    events.emit(DeviceEvent::Error("not connected".into()));
+                    events.emit(DeviceEvent::JobRefused("not connected".into()));
+                } else if self.is_busy() {
+                    events.emit(DeviceEvent::JobRefused("a job is already running".into()));
                 } else if self.state.needs_attention() {
                     // Refuse rather than let the firmware reject every line
                     // with error:9 and bury the real cause in scrollback.
-                    events.emit(DeviceEvent::Error(
+                    events.emit(DeviceEvent::JobRefused(
                         "machine is in alarm; home ($H) or unlock ($X) first".into(),
                     ));
-                } else {
-                    let mut streamer = JobStreamer::new(&program, self.dialect.rx_buffer_size());
-                    streamer.start();
-                    events.emit(DeviceEvent::JobProgress(Box::new(streamer.progress())));
-                    self.job = Some(streamer);
+                } else if self.write_raw(b"$$\n", events) {
+                    self.pending = Some(PendingJob {
+                        job: JobStreamer::new(&program, self.dialect.rx_buffer_size()),
+                        asked: Instant::now(),
+                        answered: false,
+                        laser_mode: None,
+                    });
                 }
             }
 
@@ -289,18 +353,128 @@ impl Worker {
             }
 
             DeviceCommand::AbortJob => {
-                if let Some(job) = self.job.as_mut() {
-                    job.abort();
-                }
                 // A soft reset is the only way to stop motion already queued in
                 // the planner. Without it, aborting merely stops *sending* and
                 // the machine finishes whatever is buffered.
                 self.write_raw(&[self.dialect.soft_reset_byte()], events);
-                self.report_progress(events);
-                self.job = None;
+                self.cancel_job(events);
             }
         }
         true
+    }
+
+    /// Whether a job is streaming or about to.
+    fn is_busy(&self) -> bool {
+        self.job.is_some() || self.pending.is_some()
+    }
+
+    /// Forget the current job because the operator stopped it. The caller has
+    /// already told the machine.
+    fn cancel_job(&mut self, events: &EventSink<'_>) {
+        self.pending = None;
+        if let Some(job) = self.job.as_mut() {
+            job.abort();
+        }
+        self.report_progress(events);
+        self.job = None;
+    }
+
+    /// Stop the machine if a job is running, before letting go of the link.
+    ///
+    /// Closing the port does not stop anything by itself: the controller
+    /// finishes what it has buffered and halts wherever that ends, with a
+    /// constant-power beam still lit.
+    fn halt_running_job(&mut self, events: &EventSink<'_>) {
+        if self.job.is_some() {
+            self.write_raw(&[self.dialect.soft_reset_byte()], events);
+        }
+        self.cancel_job(events);
+    }
+
+    /// Close the transport and end anything that depended on it.
+    ///
+    /// The job has to go too. Left behind, it would resume into whatever is
+    /// connected next, from the middle and with none of its modal state.
+    fn drop_link(&mut self, events: &EventSink<'_>) {
+        self.pending = None;
+        if let Some(job) = self.job.as_mut() {
+            job.interrupt("connection to the machine was lost");
+        }
+        self.report_progress(events);
+        self.job = None;
+
+        self.transport = None;
+        self.partial.clear();
+        self.state = MachineState::Disconnected;
+        events.emit(DeviceEvent::Disconnected);
+    }
+
+    /// Feed a response to the settings check, if one is under way. Returns
+    /// whether it was part of the answer.
+    fn check_pending(&mut self, response: &Response, events: &EventSink<'_>) -> bool {
+        let Some(pending) = self.pending.as_mut() else {
+            return false;
+        };
+        match response {
+            Response::Setting { number, value } => {
+                pending.answered = true;
+                if *number == LASER_MODE_SETTING {
+                    // Some builds append a description: "1 (laser mode, bool)".
+                    pending.laser_mode = Some(!value.starts_with('0'));
+                }
+                true
+            }
+            Response::Ok if pending.answered => {
+                let Some(PendingJob {
+                    mut job,
+                    laser_mode,
+                    ..
+                }) = self.pending.take()
+                else {
+                    return true;
+                };
+                if laser_mode == Some(false) {
+                    events.emit(DeviceEvent::JobRefused(
+                        "laser mode is off on the controller ($32=0), so the beam \
+                         could stay on while the head travels. Enter $32=1 in the \
+                         console, then run again."
+                            .into(),
+                    ));
+                    return true;
+                }
+                if laser_mode.is_none() {
+                    // Older firmware has no such setting to report. Refusing
+                    // would make the machine unusable, so say so and carry on.
+                    events.emit(DeviceEvent::Error(
+                        "the controller does not report laser mode ($32), so it \
+                         could not be checked; watch that the beam goes off \
+                         between cuts"
+                            .into(),
+                    ));
+                }
+                job.start();
+                events.emit(DeviceEvent::JobProgress(Box::new(job.progress())));
+                self.job = Some(job);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Give up on a settings check the controller never answered.
+    fn expire_pending(&mut self, events: &EventSink<'_>) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.asked.elapsed() > SETTINGS_TIMEOUT)
+        {
+            self.pending = None;
+            events.emit(DeviceEvent::JobRefused(
+                "the controller did not answer a settings check ($$), so the job \
+                 was not started"
+                    .into(),
+            ));
+        }
     }
 
     /// Push as many job lines as the firmware's buffer will take.
@@ -350,6 +524,7 @@ impl Worker {
     }
 
     fn attach(&mut self, transport: Box<dyn Transport>, events: &EventSink<'_>) {
+        self.halt_running_job(events);
         let description = transport.description();
         self.transport = Some(transport);
         self.partial.clear();
@@ -368,9 +543,7 @@ impl Worker {
             Ok(()) => true,
             Err(e) => {
                 events.emit(DeviceEvent::Error(format!("write failed: {e}")));
-                self.transport = None;
-                self.state = MachineState::Disconnected;
-                events.emit(DeviceEvent::Disconnected);
+                self.drop_link(events);
                 false
             }
         }
@@ -388,9 +561,7 @@ impl Worker {
             Ok(n) => n,
             Err(e) => {
                 events.emit(DeviceEvent::Error(format!("read failed: {e}")));
-                self.transport = None;
-                self.state = MachineState::Disconnected;
-                events.emit(DeviceEvent::Disconnected);
+                self.drop_link(events);
                 return false;
             }
         };
@@ -413,10 +584,23 @@ impl Worker {
                 events.emit(DeviceEvent::Status(status.clone()));
             }
 
+            // The answer to our own settings check: not something the operator
+            // asked for, so it stays out of the console.
+            if self.check_pending(&response, events) {
+                continue;
+            }
+
             // Feed the streamer first: an `ok` frees buffer space, and an
             // error must stop the job before any further line is queued.
             if let Some(job) = self.job.as_mut() {
                 job.on_response(&response);
+                // A banner mid-job means the board restarted on its own, from a
+                // brown-out or a pressed reset button. A job only starts once
+                // the controller has answered, so this is never the power-up
+                // banner arriving late.
+                if matches!(response, Response::Welcome { .. }) {
+                    job.interrupt("the controller restarted during the job");
+                }
             }
             self.report_progress(events);
             if self.job.as_ref().is_some_and(|j| j.state().is_finished()) {
@@ -627,5 +811,365 @@ mod tests {
         });
         // Drop joins the thread; a hang here means the shutdown path is broken.
         drop(handle);
+    }
+}
+
+/// Jobs that end badly, against a board that answers only when told to.
+///
+/// The simulator replies to every line the instant it arrives, so nothing is
+/// ever in flight and none of these situations can arise with it.
+#[cfg(test)]
+mod interrupted_jobs {
+    use super::*;
+    use hburn_device::{JobState, TransportError};
+    use std::sync::{Arc, Mutex};
+
+    const BANNER: &str = "Grbl 1.1f ['$' for help]";
+    const RESET: &str = "\u{18}";
+
+    #[derive(Clone, Default)]
+    struct Board {
+        replies: Arc<Mutex<Vec<u8>>>,
+        written: Arc<Mutex<String>>,
+        unplugged: Arc<Mutex<bool>>,
+    }
+
+    impl Board {
+        fn reply(&self, line: &str) {
+            let mut replies = self.replies.lock().unwrap();
+            replies.extend(line.as_bytes());
+            replies.extend(b"\r\n");
+        }
+
+        /// Everything written since the last call.
+        fn take_written(&self) -> String {
+            std::mem::take(&mut *self.written.lock().unwrap())
+        }
+    }
+
+    impl Transport for Board {
+        fn write(&mut self, data: &[u8]) -> Result<(), TransportError> {
+            self.written
+                .lock()
+                .unwrap()
+                .push_str(&String::from_utf8_lossy(data));
+            Ok(())
+        }
+
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize, TransportError> {
+            if *self.unplugged.lock().unwrap() {
+                return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into());
+            }
+            let mut replies = self.replies.lock().unwrap();
+            let n = replies.len().min(buf.len());
+            buf[..n].copy_from_slice(&replies[..n]);
+            replies.drain(..n);
+            Ok(n)
+        }
+
+        fn description(&self) -> String {
+            "scripted board".into()
+        }
+    }
+
+    /// A worker driven by hand, one turn of the loop at a time.
+    struct Rig {
+        worker: Worker,
+        board: Board,
+        tx: Sender<DeviceEvent>,
+        rx: Receiver<DeviceEvent>,
+        waker: Waker,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            let (tx, rx) = crossbeam_channel::unbounded();
+            let board = Board::default();
+            Self {
+                worker: Worker {
+                    transport: Some(Box::new(board.clone())),
+                    dialect: Grbl11,
+                    partial: Vec::new(),
+                    last_poll: Instant::now(),
+                    state: MachineState::Idle,
+                    job: None,
+                    pending: None,
+                    last_progress: None,
+                },
+                board,
+                tx,
+                rx,
+                waker: Box::new(|| {}),
+            }
+        }
+
+        fn command(&mut self, cmd: DeviceCommand) {
+            let events = &EventSink {
+                tx: &self.tx,
+                waker: &self.waker,
+            };
+            self.worker.handle_command(cmd, events);
+        }
+
+        fn turn(&mut self) {
+            let events = &EventSink {
+                tx: &self.tx,
+                waker: &self.waker,
+            };
+            self.worker.expire_pending(events);
+            self.worker.pump_job(events);
+            self.worker.pump(events);
+            self.worker.pump_job(events);
+        }
+
+        fn reply(&mut self, line: &str) {
+            self.board.reply(line);
+            self.turn();
+        }
+
+        /// Start a job long enough that most of it cannot be in flight.
+        fn running() -> Self {
+            let mut rig = Self::new();
+            rig.command(DeviceCommand::RunJob(program()));
+            rig.reply("$32=1");
+            rig.reply("ok");
+            assert!(rig.board.take_written().contains("G1 X0 "), "not started");
+            rig.events();
+            rig
+        }
+
+        fn events(&self) -> Vec<DeviceEvent> {
+            self.rx.try_iter().collect()
+        }
+
+        /// Unlock, as an operator would, and return what else went out.
+        fn unlock(&mut self) -> String {
+            self.board.take_written();
+            self.command(DeviceCommand::Send("$X".into()));
+            self.reply("ok");
+            self.turn();
+            self.board.take_written()
+        }
+    }
+
+    fn program() -> String {
+        (0..60)
+            .map(|i| format!("G1 X{i} Y{i} F600 S500\n"))
+            .collect()
+    }
+
+    fn last_job_state(events: &[DeviceEvent]) -> Option<JobState> {
+        events.iter().rev().find_map(|e| match e {
+            DeviceEvent::JobProgress(p) => Some(p.state),
+            _ => None,
+        })
+    }
+
+    fn refusal(events: &[DeviceEvent]) -> Option<&str> {
+        events.iter().find_map(|e| match e {
+            DeviceEvent::JobRefused(why) => Some(why.as_str()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn a_reset_job_does_not_resume_at_the_next_ok() {
+        // Regression: Reset left the job alive with its lines counted as in
+        // flight. The `ok` to an unlock freed room, and the cut carried on from
+        // the middle with the head in whatever mode the reset left.
+        let mut rig = Rig::running();
+        rig.command(DeviceCommand::Realtime(0x18));
+        assert_eq!(last_job_state(&rig.events()), Some(JobState::Aborted));
+
+        rig.reply(BANNER);
+        assert_eq!(rig.unlock(), "$X\n");
+    }
+
+    #[test]
+    fn a_job_does_not_survive_the_cable_being_pulled() {
+        let mut rig = Rig::running();
+        *rig.board.unplugged.lock().unwrap() = true;
+        rig.turn();
+        let events = rig.events();
+        assert_eq!(last_job_state(&events), Some(JobState::Failed));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, DeviceEvent::Disconnected))
+        );
+
+        // Plugged back in, the new connection must start with nothing to send.
+        let board = Board::default();
+        {
+            let events = &EventSink {
+                tx: &rig.tx,
+                waker: &rig.waker,
+            };
+            rig.worker.attach(Box::new(board.clone()), events);
+        }
+        rig.board = board;
+        rig.reply(BANNER);
+        assert_eq!(rig.unlock(), "$X\n");
+    }
+
+    #[test]
+    fn disconnecting_mid_job_stops_the_machine_first() {
+        // Closing the port alone leaves the controller working through its
+        // buffer with nobody able to stop it.
+        let mut rig = Rig::running();
+        rig.command(DeviceCommand::Disconnect);
+        assert_eq!(rig.board.take_written(), RESET);
+        let events = rig.events();
+        assert_eq!(last_job_state(&events), Some(JobState::Aborted));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, DeviceEvent::Disconnected))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn disconnecting_when_idle_does_not_reset_the_machine() {
+        let mut rig = Rig::new();
+        rig.command(DeviceCommand::Disconnect);
+        assert_eq!(rig.board.take_written(), "");
+    }
+
+    #[test]
+    fn a_controller_restart_ends_the_job() {
+        let mut rig = Rig::running();
+        rig.reply(BANNER);
+        assert_eq!(last_job_state(&rig.events()), Some(JobState::Failed));
+        // Lines sent after the board came back would run as rapids, so the
+        // buffer is flushed as well.
+        assert!(rig.board.take_written().starts_with(RESET));
+        assert_eq!(rig.unlock(), "$X\n");
+    }
+
+    #[test]
+    fn manual_commands_are_not_spliced_into_a_job() {
+        let mut rig = Rig::running();
+        for line in ["$J=G91 G21 X10 F1000", "G10 L20 P0 X0 Y0", "G0 X0 Y0"] {
+            rig.command(DeviceCommand::Send(line.into()));
+        }
+        assert_eq!(rig.board.take_written(), "");
+        assert!(rig.worker.job.is_some(), "the job itself must carry on");
+        assert_eq!(
+            rig.events()
+                .iter()
+                .filter(|e| matches!(e, DeviceEvent::Error(_)))
+                .count(),
+            3
+        );
+    }
+
+    #[test]
+    fn console_hold_and_resume_keep_the_job_in_step() {
+        let mut rig = Rig::running();
+        rig.command(DeviceCommand::Realtime(b'!'));
+        rig.reply("ok");
+        assert_eq!(rig.board.take_written(), "!", "sent more while held");
+        rig.command(DeviceCommand::Realtime(b'~'));
+        rig.turn();
+        assert!(rig.board.take_written().contains("G1 X"));
+    }
+
+    #[test]
+    fn laser_mode_off_refuses_the_job() {
+        let mut rig = Rig::new();
+        rig.command(DeviceCommand::RunJob(program()));
+        rig.turn();
+        assert_eq!(
+            rig.board.take_written(),
+            "$$\n",
+            "nothing before the answer"
+        );
+
+        rig.reply("$32=0");
+        rig.reply("ok");
+        rig.turn();
+        assert_eq!(rig.board.take_written(), "");
+        let events = rig.events();
+        assert!(refusal(&events).expect("refused").contains("$32=1"));
+        // And the machine is usable again, to put it right.
+        rig.command(DeviceCommand::Send("$32=1".into()));
+        assert_eq!(rig.board.take_written(), "$32=1\n");
+    }
+
+    #[test]
+    fn an_earlier_commands_ok_is_not_taken_for_the_answer() {
+        let mut rig = Rig::new();
+        rig.command(DeviceCommand::Send("G0 X5".into()));
+        rig.command(DeviceCommand::RunJob(program()));
+        rig.board.take_written();
+        rig.reply("ok"); // for the G0
+        assert_eq!(rig.board.take_written(), "");
+        rig.reply("$32=1");
+        rig.reply("ok");
+        assert!(rig.board.take_written().contains("G1 X0 "));
+    }
+
+    #[test]
+    fn firmware_without_laser_mode_runs_with_a_warning() {
+        let mut rig = Rig::new();
+        rig.command(DeviceCommand::RunJob(program()));
+        rig.reply("$30=1000");
+        rig.reply("ok");
+        assert!(rig.board.take_written().contains("G1 X0 "));
+        assert!(
+            rig.events()
+                .iter()
+                .any(|e| matches!(e, DeviceEvent::Error(m) if m.contains("$32")))
+        );
+    }
+
+    #[test]
+    fn an_unanswered_check_does_not_start_the_job() {
+        let mut rig = Rig::new();
+        rig.command(DeviceCommand::RunJob(program()));
+        rig.board.take_written();
+        let pending = rig.worker.pending.as_mut().expect("waiting");
+        pending.asked = Instant::now()
+            .checked_sub(SETTINGS_TIMEOUT * 2)
+            .expect("uptime exceeds the timeout");
+        rig.turn();
+        assert_eq!(rig.board.take_written(), "");
+        assert!(refusal(&rig.events()).is_some());
+        assert!(!rig.worker.is_busy());
+    }
+
+    #[test]
+    fn stopping_during_the_check_cancels_the_job() {
+        let mut rig = Rig::new();
+        rig.command(DeviceCommand::RunJob(program()));
+        rig.command(DeviceCommand::AbortJob);
+        rig.board.take_written();
+        rig.reply("$32=1");
+        rig.reply("ok");
+        assert_eq!(rig.board.take_written(), "");
+    }
+
+    #[test]
+    fn a_second_job_is_refused_while_one_is_running() {
+        let mut rig = Rig::running();
+        rig.command(DeviceCommand::RunJob(program()));
+        assert_eq!(rig.board.take_written(), "");
+        assert!(refusal(&rig.events()).is_some());
+    }
+
+    #[test]
+    fn the_simulator_runs_a_whole_job() {
+        let handle = DeviceHandle::spawn();
+        handle.send(DeviceCommand::ConnectMock);
+        handle.send(DeviceCommand::RunJob(program()));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut events = Vec::new();
+        while Instant::now() < deadline && last_job_state(&events) != Some(JobState::Completed) {
+            events.extend(handle.poll());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(last_job_state(&events), Some(JobState::Completed));
     }
 }
