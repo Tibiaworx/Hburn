@@ -189,6 +189,11 @@ impl JobPanel {
         self.error = None;
     }
 
+    /// Show why the machine would not start the job.
+    pub fn refused(&mut self, why: &str) {
+        self.error = Some(format!("Not started: {why}"));
+    }
+
     /// Whether a job is currently streaming.
     #[must_use]
     pub fn is_running(&self) -> bool {
@@ -228,10 +233,10 @@ impl JobPanel {
 
     /// Re-post the existing toolpath.
     ///
-    /// The IR is always in bed coordinates, so changing where the job starts
-    /// changes only the G-code — no need to re-run generation, which for a
-    /// raster engrave is seconds of work.
-    fn repost(&mut self) {
+    /// The IR is always in bed coordinates, so changing where the job starts —
+    /// or any other machine setting — changes only the G-code. No need to
+    /// re-run generation, which for a raster engrave is seconds of work.
+    pub fn repost(&mut self) {
         if let Some(toolpath) = &self.toolpath {
             self.gcode = Some(GrblPost.post(toolpath, &self.profile));
         }
@@ -491,7 +496,10 @@ impl JobPanel {
             status.map(|s| hburn_geom::Point::new(s.work_position().x, s.work_position().y));
 
         match hburn_post::frame_program(toolpath, &options, &self.profile) {
-            Ok(program) => device.send(DeviceCommand::RunJob(program)),
+            Ok(program) => {
+                self.error = None;
+                device.send(DeviceCommand::RunJob(program));
+            }
             Err(e) => self.error = Some(format!("cannot frame: {e}")),
         }
     }
@@ -559,6 +567,7 @@ impl JobPanel {
                 && let Some(gcode) = self.gcode.clone()
             {
                 self.progress = None;
+                self.error = None;
                 device.send(DeviceCommand::RunJob(gcode));
             }
 

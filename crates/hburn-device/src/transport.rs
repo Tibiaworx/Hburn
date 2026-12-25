@@ -246,6 +246,8 @@ pub struct MockTransport {
     state: crate::MachineState,
     position: crate::Position,
     modal: Modal,
+    /// The `$32` setting.
+    laser_mode: bool,
     faults: MockFaults,
     /// Commands received, in order — the assertion surface for tests.
     pub history: Vec<String>,
@@ -276,6 +278,7 @@ impl MockTransport {
             state: crate::MachineState::Idle,
             position: crate::Position::default(),
             modal: Modal::default(),
+            laser_mode: true,
             faults,
             history: Vec::new(),
         };
@@ -386,6 +389,19 @@ impl MockTransport {
         if trimmed == "$X" {
             self.state = crate::MachineState::Idle;
             self.emit("[MSG:Caution: Unlocked]");
+            self.emit("ok");
+            return;
+        }
+
+        if trimmed == "$$" {
+            self.emit("$30=1000");
+            self.emit(&format!("$32={}", u8::from(self.laser_mode)));
+            self.emit("ok");
+            return;
+        }
+
+        if let Some(value) = trimmed.strip_prefix("$32=") {
+            self.laser_mode = value != "0";
             self.emit("ok");
             return;
         }

@@ -194,6 +194,9 @@ impl Console {
             }
             // Drives the position readout, not the log.
             DeviceEvent::Status(_) => {}
+            DeviceEvent::JobRefused(why) => {
+                self.push(LineKind::Error, format!("job not started: {why}"));
+            }
             DeviceEvent::Error(msg) => self.push(LineKind::Error, msg.clone()),
         }
     }
@@ -205,17 +208,18 @@ impl Console {
         device: &DeviceHandle,
         status: Option<&MachineStatus>,
         has_z_axis: bool,
+        job_running: bool,
     ) {
         self.connection_bar(ui, device);
         ui.separator();
         self.status_readout(ui, status);
         ui.separator();
-        self.jog_controls(ui, device, status, has_z_axis);
+        self.jog_controls(ui, device, status, has_z_axis, job_running);
         ui.separator();
-        self.fire_controls(ui, device, status);
+        self.fire_controls(ui, device, status, job_running);
         ui.separator();
         self.scrollback(ui);
-        self.command_entry(ui, device);
+        self.command_entry(ui, device, job_running);
     }
 
     fn connection_bar(&mut self, ui: &mut egui::Ui, device: &DeviceHandle) {
@@ -319,11 +323,14 @@ impl Console {
         device: &DeviceHandle,
         status: Option<&MachineStatus>,
         has_z_axis: bool,
+        job_running: bool,
     ) {
         let state = status.map_or(MachineState::Disconnected, |s| s.state);
-        // Jogging into an alarm state is refused by the firmware anyway; greying
-        // the buttons out says so before the user gets an error:9.
-        let can_jog = self.connected && !state.needs_attention();
+        let can_jog = self.connected && accepts_manual_moves(state, job_running);
+
+        if job_running {
+            ui.weak("Locked while a job is running. Hold and Reset still work.");
+        }
 
         ui.horizontal_wrapped(|ui| {
             ui.label("Step");
@@ -412,6 +419,20 @@ impl Console {
                          far lower than the gantry and will stall at a rate that \
                          crosses the bed comfortably.",
                     );
+                    // Separate from Set origin: X/Y zero moves with every piece
+                    // of material, focus only when the thickness changes.
+                    if ui
+                        .button("Set Z zero")
+                        .on_hover_text(
+                            "Make the current height Z0 (G10 L20 P0). Press it with \
+                             the laser in focus on the material: every layer's Z \
+                             offset is measured from here. Stored by the \
+                             controller; X and Y are left alone.",
+                        )
+                        .clicked()
+                    {
+                        device.send(DeviceCommand::Send(SET_Z_ZERO.into()));
+                    }
                 });
             });
 
@@ -503,9 +524,10 @@ impl Console {
         ui: &mut egui::Ui,
         device: &DeviceHandle,
         status: Option<&MachineStatus>,
+        job_running: bool,
     ) {
         let state = status.map_or(MachineState::Disconnected, |s| s.state);
-        let can_fire = self.connected && !state.needs_attention() && state.can_start_job();
+        let can_fire = self.connected && !job_running && state.can_start_job();
 
         ui.horizontal_wrapped(|ui| {
             // The label must not change with the firing state. egui derives a
@@ -656,12 +678,16 @@ impl Console {
             });
     }
 
-    fn command_entry(&mut self, ui: &mut egui::Ui, device: &DeviceHandle) {
+    fn command_entry(&mut self, ui: &mut egui::Ui, device: &DeviceHandle, job_running: bool) {
         ui.horizontal(|ui| {
             let response = ui.add_enabled(
-                self.connected,
+                self.connected && !job_running,
                 egui::TextEdit::singleline(&mut self.input)
-                    .hint_text("G-code or $ command")
+                    .hint_text(if job_running {
+                        "Locked while a job is running"
+                    } else {
+                        "G-code or $ command"
+                    })
                     .desired_width(f32::INFINITY)
                     .font(egui::TextStyle::Monospace),
             );
@@ -721,9 +747,50 @@ impl Console {
     }
 }
 
+/// Makes the current height Z0 in the active work coordinates.
+///
+/// Names Z alone. `G10 L20` changes only the axes it is given, so this cannot
+/// disturb an X/Y origin already set for the material.
+const SET_Z_ZERO: &str = "G10 L20 P0 Z0";
+
+/// Whether jogging, homing and setting the origin make sense right now.
+///
+/// Not in an alarm, where the firmware refuses them anyway and greying the
+/// buttons says so before the user gets an error:9. And not while anything else
+/// is driving the head: a jog is rejected mid-motion, while moving the origin
+/// or sending the head to it is accepted, and wrecks the cut in progress. The
+/// machine state is checked as well as the job, because the last moves of a job
+/// are still running after its final line has been acknowledged.
+fn accepts_manual_moves(state: MachineState, job_running: bool) -> bool {
+    !job_running
+        && !state.needs_attention()
+        && !matches!(
+            state,
+            MachineState::Run | MachineState::Hold | MachineState::Home
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_moves_are_locked_while_the_head_is_busy() {
+        assert!(accepts_manual_moves(MachineState::Idle, false));
+        // Queuing another jog behind the current one is normal use.
+        assert!(accepts_manual_moves(MachineState::Jog, false));
+
+        // The status poll lags a job's start, so the job alone must lock it.
+        assert!(!accepts_manual_moves(MachineState::Idle, true));
+        for state in [
+            MachineState::Run,
+            MachineState::Hold,
+            MachineState::Home,
+            MachineState::Alarm,
+        ] {
+            assert!(!accepts_manual_moves(state, false), "{state:?}");
+        }
+    }
 
     #[test]
     fn scrollback_is_bounded() {

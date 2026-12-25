@@ -253,13 +253,19 @@ Fixed on day one, because they are expensive to change later:
 
 ## Safety
 
-This software drives a device that can start a fire. Two rules are enforced in
-`hburn-device` rather than left to the UI:
+This software drives a device that can start a fire. These rules are enforced below the
+UI, in `hburn-device` and the device thread, rather than left to which buttons are enabled:
 
 - An `ALARM` state locks out G-code until the operator explicitly clears it. Nothing
   auto-unlocks.
 - Real-time control bytes (feed hold, soft reset) bypass the send queue entirely, so a
   stop request is never stuck behind buffered motion.
+- A job ends when its machine does. A reset, a pulled cable or a controller restart drops
+  the job for good; it never resumes from the middle on the next connection.
+- Nothing is spliced into a running job. Jogs, origin changes and typed commands are
+  refused until it finishes.
+- Laser mode (`$32=1`) is checked before every job and frame. Without it GRBL keeps the
+  beam lit between cuts.
 
 Never leave a running laser unattended.
 

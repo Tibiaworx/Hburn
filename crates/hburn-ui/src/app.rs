@@ -304,6 +304,7 @@ impl HburnApp {
                 DeviceEvent::JobProgress(progress) => {
                     self.job.progress = Some((**progress).clone());
                 }
+                DeviceEvent::JobRefused(why) => self.job.refused(why),
                 DeviceEvent::Disconnected => {
                     // Otherwise the readout keeps showing the last known
                     // position of a machine that is no longer attached.
@@ -1092,10 +1093,15 @@ impl HburnApp {
                              most common cause of a laser that barely marks, or one \
                              that runs everything at full power.",
                     );
-                    ui.add(
-                        egui::DragValue::new(&mut self.job.profile.max_spindle_value)
-                            .range(1.0..=100_000.0),
-                    );
+                    // Every setting below changes the G-code, so a job that
+                    // is already generated is re-posted rather than left to
+                    // run with the old values.
+                    let mut machine_changed = ui
+                        .add(
+                            egui::DragValue::new(&mut self.job.profile.max_spindle_value)
+                                .range(1.0..=100_000.0),
+                        )
+                        .changed();
 
                     ui.separator();
 
@@ -1103,12 +1109,26 @@ impl HburnApp {
                     // layer's Z offset and per-pass step are computed and then
                     // silently dropped — which reads as the settings not
                     // working rather than as the axis being disabled.
-                    ui.checkbox(&mut self.job.profile.has_z_axis, "Z axis fitted")
+                    machine_changed |= ui
+                        .checkbox(&mut self.job.profile.has_z_axis, "Z axis fitted")
                         .on_hover_text(
                             "Enable if the machine has a motorised Z. Off, the \
                              per-layer Z offset and step in Cuts & Layers are \
                              ignored and no Z words are sent.",
-                        );
+                        )
+                        .changed();
+                    machine_changed |= ui
+                        .checkbox(&mut self.job.profile.fit_arcs, "Send curves as arcs")
+                        .on_hover_text(
+                            "Write curves as G2/G3 arcs instead of hundreds of \
+                             tiny straight moves, so the head doesn't hesitate \
+                             on fast cuts. Turn off only if the controller \
+                             mishandles arcs.",
+                        )
+                        .changed();
+                    if machine_changed {
+                        self.job.repost();
+                    }
 
                     ui.separator();
                     if ui
@@ -1441,9 +1461,13 @@ impl egui_dock::TabViewer for Viewer<'_> {
                 );
             }
 
-            Tab::Console => self
-                .console
-                .ui(ui, self.device, self.status, self.has_z_axis),
+            Tab::Console => self.console.ui(
+                ui,
+                self.device,
+                self.status,
+                self.has_z_axis,
+                self.job.is_running(),
+            ),
         }
     }
 

@@ -267,6 +267,27 @@ impl JobStreamer {
         }
     }
 
+    /// End the job because something outside the program cut it short — the
+    /// controller reset itself, or the link dropped.
+    ///
+    /// Whatever was in flight is gone, so there is no resuming: the firmware
+    /// has forgotten its modal state, and the next line would run without the
+    /// `G1`, feed or laser mode it relies on.
+    pub fn interrupt(&mut self, reason: &str) {
+        if !self.state.is_active() {
+            return;
+        }
+        self.fail(JobFailure {
+            line_number: self.oldest_unacked + 1,
+            line: self
+                .lines
+                .get(self.oldest_unacked)
+                .cloned()
+                .unwrap_or_default(),
+            message: reason.to_string(),
+        });
+    }
+
     fn fail(&mut self, failure: JobFailure) {
         if self.failure.is_none() {
             self.failure = Some(failure);

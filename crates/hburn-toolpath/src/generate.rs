@@ -56,6 +56,15 @@ pub fn generate(doc: &Document, opts: &GenerateOptions) -> Result<Toolpath, Tool
     let mut head = Point::new(0.0, 0.0);
     let mut air_on = false;
 
+    // Z is all or nothing across the job. A layer at zero still has to say so
+    // when another layer moves the axis, or it is cut wherever that one left
+    // the head — out of focus. When no layer uses Z the axis is never touched.
+    let uses_z = layers
+        .iter()
+        .filter_map(|(index, _)| doc.layer(*index))
+        .any(|layer| moves_z(&layer.settings));
+    let mut z = None;
+
     for (layer_index, shape_ids) in layers {
         let Some(layer) = doc.layer(layer_index) else {
             continue;
@@ -109,10 +118,10 @@ pub fn generate(doc: &Document, opts: &GenerateOptions) -> Result<Toolpath, Tool
         };
 
         // Emitting M4 once per layer rather than around every contour relies on
-        // GRBL's laser mode ($32=1), where G0 forces the laser off. That is not
-        // a blind assumption: GRBL *rejects* M4 outright when laser mode is
-        // disabled, so a misconfigured machine fails at the first M4 instead of
-        // dragging a lit beam across the workpiece during travels.
+        // GRBL's laser mode ($32=1), where G0 forces the laser off. GRBL does
+        // not enforce that itself: with laser mode off it accepts M4 as plain
+        // "spindle counter-clockwise" and drags a lit beam across the workpiece
+        // during travels. The device thread checks $32 before starting a job.
         toolpath.push(Op::SetLaser {
             on: true,
             mode: laser_mode,
@@ -121,9 +130,12 @@ pub fn generate(doc: &Document, opts: &GenerateOptions) -> Result<Toolpath, Tool
         let order = order_contours(&contours, head, opts);
 
         for pass in 0..settings.passes {
-            if settings.z_step != 0.0 || settings.z_offset != 0.0 {
-                let z = settings.z_offset + settings.z_step * f64::from(pass);
-                toolpath.push(Op::ZMove { z });
+            if uses_z {
+                let target = settings.z_offset + settings.z_step * f64::from(pass);
+                if z != Some(target) {
+                    toolpath.push(Op::ZMove { z: target });
+                    z = Some(target);
+                }
             }
 
             if wants_images {
@@ -152,6 +164,12 @@ pub fn generate(doc: &Document, opts: &GenerateOptions) -> Result<Toolpath, Tool
         toolpath.push(Op::AirAssist { on: false });
     }
 
+    // Leave the axis where the operator zeroed it, so the next job — which may
+    // not mention Z at all — starts in focus.
+    if z.is_some_and(|z| z != 0.0) {
+        toolpath.push(Op::ZMove { z: 0.0 });
+    }
+
     // `is_burning`, not `is_cut`: a program made only of zero-power lead moves
     // would technically contain cut ops while removing no material at all.
     if !toolpath.ops.iter().any(Op::is_burning) {
@@ -160,6 +178,13 @@ pub fn generate(doc: &Document, opts: &GenerateOptions) -> Result<Toolpath, Tool
 
     toolpath.origin = Some(Point::new(0.0, 0.0));
     Ok(toolpath)
+}
+
+/// Whether a layer moves the Z axis away from zero at any point.
+///
+/// The per-pass step only counts when there is a second pass to apply it to.
+fn moves_z(settings: &CutSettings) -> bool {
+    settings.z_offset != 0.0 || (settings.z_step != 0.0 && settings.passes > 1)
 }
 
 /// Emit contour-following cuts, returning the new head position.
@@ -493,7 +518,7 @@ mod tests {
         doc.layer_mut(0).expect("layer 0").settings.z_offset = -3.5;
 
         let toolpath = generate(&doc, &GenerateOptions::default()).expect("generates");
-        assert_eq!(z_moves(&toolpath), vec![-3.5]);
+        assert_eq!(z_moves(&toolpath), vec![-3.5, 0.0]);
     }
 
     #[test]
@@ -508,7 +533,56 @@ mod tests {
         }
 
         let toolpath = generate(&doc, &GenerateOptions::default()).expect("generates");
-        assert_eq!(z_moves(&toolpath), vec![-1.0, -1.5, -2.0]);
+        assert_eq!(z_moves(&toolpath), vec![-1.0, -1.5, -2.0, 0.0]);
+    }
+
+    #[test]
+    fn a_layer_at_zero_is_not_cut_at_the_previous_layers_height() {
+        // Regression: only layers with a Z setting emitted one, so the layer
+        // after a -3 mm offset was cut 3 mm out of focus.
+        let mut doc = doc_with(vec![square_path(0.0, 0.0, 10.0)]);
+        doc.add(Shape::path(square_path(20.0, 0.0, 10.0)).with_layer(1));
+        doc.layer_mut(1).expect("layer 1").output = true;
+        doc.layer_mut(0).expect("layer 0").settings.z_offset = -3.0;
+
+        let toolpath = generate(&doc, &GenerateOptions::default()).expect("generates");
+        assert_eq!(z_moves(&toolpath), vec![-3.0, 0.0]);
+
+        // And the return happens before the second layer burns, not after.
+        let mut z = None;
+        let mut layer = None;
+        for op in &toolpath.ops {
+            match op {
+                Op::LayerMark { layer: index, .. } => layer = Some(*index),
+                Op::ZMove { z: to } => z = Some(*to),
+                op if op.is_burning() => {
+                    let expected = if layer == Some(0) { -3.0 } else { 0.0 };
+                    assert_eq!(z, Some(expected), "layer {layer:?}");
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn a_zero_layer_before_an_offset_one_states_its_height() {
+        // A job stopped part-way leaves Z wherever it was, so the first layer
+        // cannot assume it starts at zero.
+        let mut doc = doc_with(vec![square_path(0.0, 0.0, 10.0)]);
+        doc.add(Shape::path(square_path(20.0, 0.0, 10.0)).with_layer(1));
+        doc.layer_mut(1).expect("layer 1").output = true;
+        doc.layer_mut(1).expect("layer 1").settings.z_offset = -3.0;
+
+        let toolpath = generate(&doc, &GenerateOptions::default()).expect("generates");
+        assert_eq!(z_moves(&toolpath), vec![0.0, -3.0, 0.0]);
+    }
+
+    #[test]
+    fn a_step_with_only_one_pass_leaves_z_alone() {
+        let mut doc = doc_with(vec![square_path(0.0, 0.0, 10.0)]);
+        doc.layer_mut(0).expect("layer 0").settings.z_step = -0.5;
+        let toolpath = generate(&doc, &GenerateOptions::default()).expect("generates");
+        assert!(z_moves(&toolpath).is_empty());
     }
 
     #[test]
