@@ -5,6 +5,7 @@ use crate::icons::{Icon, IconButton};
 use crate::theme::{self, HOLD_FILL, PRIMARY_FILL, Palette, RUN_FILL, STOP_FILL};
 use hburn_device::{JobProgress, JobState, MachineState, MachineStatus};
 use hburn_doc::Document;
+use hburn_geom::Rect;
 use hburn_post::{DeviceProfile, GrblPost, PostProcessor, StartFrom};
 use hburn_toolpath::{GenerateOptions, Toolpath, generate};
 
@@ -13,6 +14,41 @@ use hburn_toolpath::{GenerateOptions, Toolpath, generate};
 /// Deliberately larger than a default button. Stop in particular has to be
 /// findable without aiming.
 const TRANSPORT_SIZE: egui::Vec2 = egui::vec2(100.0, 38.0);
+
+/// How far past the bed counts as past it, in millimetres.
+///
+/// Only there to absorb rounding: artwork snapped to the edge comes out of
+/// generation a hair either side of zero.
+const BED_SLACK_MM: f64 = 0.005;
+
+/// Where a job takes the head off the bed, in words, or `None` if it stays on.
+///
+/// Takes the job's extents rather than the artwork's. A fill or an engraving
+/// runs up to each line from outside the shape, so artwork that fits can still
+/// make a job that does not.
+fn overrun(job: Rect, bed: Rect) -> Option<String> {
+    let edges: Vec<String> = [
+        ("left", bed.x0 - job.x0),
+        ("right", job.x1 - bed.x1),
+        ("bottom", bed.y0 - job.y0),
+        ("top", job.y1 - bed.y1),
+    ]
+    .into_iter()
+    .filter(|(_, past)| *past > BED_SLACK_MM)
+    // Rounded up, so that a small overrun never reads as 0.0 mm.
+    .map(|(edge, past)| {
+        let past = ((past - BED_SLACK_MM) * 10.0).ceil() / 10.0;
+        format!("{past:.1} mm past the {edge} edge")
+    })
+    .collect();
+
+    (!edges.is_empty()).then(|| {
+        format!(
+            "The head will go {} of the bed. Move the artwork in and Generate again.",
+            edges.join(" and ")
+        )
+    })
+}
 
 /// A large, colour-coded machine control.
 ///
@@ -198,6 +234,17 @@ impl JobPanel {
         Some(self.profile.job_origin.point(bounds))
     }
 
+    /// Where the generated job leaves the bed, if it does.
+    ///
+    /// Only answerable for absolute coordinates. Measured from the head or from
+    /// an origin on the material, the job's place on the bed is not known here.
+    fn off_bed(&self, bed: Rect) -> Option<String> {
+        if self.profile.start_from.is_relative() {
+            return None;
+        }
+        overrun(self.toolpath.as_ref()?.bounds()?, bed)
+    }
+
     /// How many ops of the preview to draw, honouring the scrubber.
     #[must_use]
     pub fn preview_limit(&self) -> Option<usize> {
@@ -377,9 +424,12 @@ impl JobPanel {
             theme::notice(ui, Palette::of(ui).danger, error);
         }
 
-        if doc.exceeds_bed() {
-            // Geometry past the limits either trips a soft-limit alarm mid-cut
-            // or grinds the gantry into a hard stop. Worth interrupting for.
+        // Going past the limits either trips a soft-limit alarm mid-cut or
+        // grinds the gantry into a hard stop. Worth interrupting for.
+        let bed = Rect::new(0.0, 0.0, doc.meta.bed_width, doc.meta.bed_height);
+        if let Some(problem) = self.off_bed(bed) {
+            theme::notice(ui, Palette::of(ui).caution, &problem);
+        } else if doc.exceeds_bed() {
             theme::notice(
                 ui,
                 Palette::of(ui).caution,
@@ -666,5 +716,72 @@ impl JobPanel {
                 ),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hburn_doc::{LayerMode, Shape};
+    use hburn_geom::Shape as _;
+
+    const BED: Rect = Rect::new(0.0, 0.0, 400.0, 300.0);
+
+    /// A generated fill of one square, `x` in from the left edge of the bed.
+    fn filled_square(x: f64) -> (Document, JobPanel) {
+        let mut doc = Document::new();
+        doc.add(Shape::path(
+            Rect::new(x, 50.0, x + 20.0, 70.0).to_path(0.01),
+        ));
+        let layer = doc.layer_mut(0).expect("layer 0");
+        layer.output = true;
+        layer.settings.mode = LayerMode::Fill;
+        layer.settings.overscan = 2.0;
+
+        let mut job = JobPanel::default();
+        job.profile.start_from = StartFrom::Absolute;
+        job.regenerate(&doc);
+        assert!(job.toolpath.is_some(), "{:?}", job.error);
+        (doc, job)
+    }
+
+    #[test]
+    fn a_fill_against_the_edge_is_warned_about_though_its_artwork_fits() {
+        let (doc, job) = filled_square(0.0);
+        assert!(!doc.exceeds_bed(), "the artwork itself is on the bed");
+        let warning = job.off_bed(BED).expect("the run-up is not");
+        assert!(warning.contains("2.0 mm past the left edge"), "{warning}");
+    }
+
+    #[test]
+    fn a_fill_with_room_for_its_run_up_is_not_warned_about() {
+        assert_eq!(filled_square(2.0).1.off_bed(BED), None);
+    }
+
+    #[test]
+    fn no_warning_when_the_place_on_the_bed_is_unknown() {
+        let (_, mut job) = filled_square(0.0);
+        for from in [StartFrom::CurrentPosition, StartFrom::UserOrigin] {
+            job.profile.start_from = from;
+            assert_eq!(job.off_bed(BED), None, "{from:?}");
+        }
+    }
+
+    #[test]
+    fn every_edge_is_checked_and_named() {
+        let warning = overrun(Rect::new(-1.0, -2.0, 403.0, 304.0), BED).expect("off every edge");
+        for want in ["1.0 mm past the left", "3.0 mm past the right"] {
+            assert!(warning.contains(want), "{warning}");
+        }
+        for want in ["2.0 mm past the bottom", "4.0 mm past the top"] {
+            assert!(warning.contains(want), "{warning}");
+        }
+    }
+
+    #[test]
+    fn rounding_is_not_an_overrun_but_a_small_one_is_never_zero() {
+        assert_eq!(overrun(Rect::new(-1e-9, 0.0, 400.0, 300.0), BED), None);
+        let small = overrun(Rect::new(-0.02, 0.0, 10.0, 10.0), BED).expect("past the edge");
+        assert!(small.contains("0.1 mm"), "{small}");
     }
 }
