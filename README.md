@@ -58,8 +58,8 @@ The interface follows the desktop's light or dark setting.
 Grab `Hburn-<version>-x86_64.AppImage` from the releases page and run it:
 
 ```bash
-chmod +x Hburn-0.1.0-x86_64.AppImage
-./Hburn-0.1.0-x86_64.AppImage
+chmod +x Hburn-0.2.0-x86_64.AppImage
+./Hburn-0.2.0-x86_64.AppImage
 ```
 
 No install step and no root. The AppImage bundles only the application itself —
@@ -137,7 +137,7 @@ X11 — worth trying first if the window misbehaves under a compositor — clear
 for the one run, which sends it through XWayland:
 
 ```bash
-WAYLAND_DISPLAY= ./Hburn-0.1.0-x86_64.AppImage
+WAYLAND_DISPLAY= ./Hburn-0.2.0-x86_64.AppImage
 ```
 
 (There is no `WINIT_UNIX_BACKEND` any more; winit dropped it in 0.29 in favour
@@ -206,6 +206,12 @@ Needs [appimagetool](https://github.com/AppImage/appimagetool/releases) on
 ```bash
 packaging/linux/build-appimage.sh
 ```
+
+Without appimagetool, `--runtime-from <AppImage>` reuses the runtime inside an
+AppImage already on hand, such as the last release, and packs with `mksquashfs`.
+
+Build on the oldest distribution the AppImage should run on: it needs a glibc at
+least as new as the one it was built against.
 
 Pass `--skip-build` to package a binary already in `target/release`. The
 AppDir under `packaging/linux/` also holds the `.desktop` entry and the
