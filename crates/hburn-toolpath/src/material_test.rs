@@ -140,7 +140,8 @@ const LABEL_LAYER: u8 = 1;
 #[derive(Debug, Clone)]
 pub struct Card {
     pub toolpath: Toolpath,
-    /// The burned area, with its lower-left corner at the origin.
+    /// The burned area. Sits as near the origin as the run-up to its scan
+    /// lines allows.
     pub footprint: Rect,
     /// Whether labels were drawn. False when they were asked for but no font
     /// could be found — the card still runs, it is just not self-describing.
@@ -428,14 +429,26 @@ pub fn build(test: &MaterialTest, fonts: Option<&FontLibrary>) -> Result<Card, M
     if test.air_assist {
         toolpath.push(Op::AirAssist { on: false });
     }
+    // Scan lines run up from outside the shape they burn, which for the left
+    // edge of the card is off the bed: X-2 on a machine that stops at X0.
+    // Moving the whole card over leaves room for it.
+    let shift = toolpath.bounds().map_or(Point::ZERO, |b| {
+        Point::new((-b.x0).max(0.0), (-b.y0).max(0.0))
+    });
+    // A card is straight lines throughout, so there are no arcs to move.
+    for op in &mut toolpath.ops {
+        if let Op::Rapid { to } | Op::Cut { to, .. } = op {
+            *to = Point::new(to.x + shift.x, to.y + shift.y);
+        }
+    }
     toolpath.origin = Some(Point::new(0.0, 0.0));
 
     #[allow(clippy::cast_precision_loss)]
     let footprint = Rect::new(
-        0.0,
-        0.0,
-        left_margin + speeds.len() as f64 * pitch - test.gap,
-        bottom_margin + powers.len() as f64 * pitch - test.gap,
+        shift.x,
+        shift.y,
+        shift.x + left_margin + speeds.len() as f64 * pitch - test.gap,
+        shift.y + bottom_margin + powers.len() as f64 * pitch - test.gap,
     );
 
     Ok(Card {
@@ -554,7 +567,10 @@ mod tests {
                 .expect("power is one of the swept powers");
 
             #[allow(clippy::cast_precision_loss)]
-            let (x0, y0) = (column as f64 * pitch, row as f64 * pitch);
+            let (x0, y0) = (
+                card.footprint.x0 + column as f64 * pitch,
+                card.footprint.y0 + row as f64 * pitch,
+            );
             let tolerance = 1e-6;
             assert!(
                 to.x >= x0 - tolerance
@@ -563,6 +579,18 @@ mod tests {
                     && to.y <= y0 + test.cell_size + tolerance,
                 "{feed} mm/min at {power} burned at {to:?}, outside its cell at ({x0}, {y0})"
             );
+        }
+    }
+
+    #[test]
+    fn the_head_never_leaves_the_corner_of_the_bed() {
+        // The run-up to each scan line reaches past the card's left edge. With
+        // the card hard against X0 that asked for X-2, a limit alarm on any
+        // machine that has limits.
+        for mode in [TestMode::Fill, TestMode::Line] {
+            let card = build(&plain(mode), None).expect("builds");
+            let b = card.toolpath.bounds().expect("moves");
+            assert!(b.x0 >= 0.0 && b.y0 >= 0.0, "{mode:?} reaches {b:?}");
         }
     }
 

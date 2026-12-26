@@ -305,10 +305,10 @@ impl MaterialTestPanel {
                         "No usable font was found, so the card will have no labels.",
                     );
                 }
-                if absolute
-                    && (card.footprint.width() > bed.width()
-                        || card.footprint.height() > bed.height())
-                {
+                // Everywhere the head goes, not just what is burned: the run-out
+                // past the last column has to fit as well.
+                let reach = card.toolpath.bounds().unwrap_or(card.footprint);
+                if absolute && (reach.x1 > bed.x1 || reach.y1 > bed.y1) {
                     ui.colored_label(
                         ui.visuals().error_fg_color,
                         "Larger than the bed — it will not fit.",

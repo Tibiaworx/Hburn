@@ -8,6 +8,13 @@ use hburn_toolpath::{Op, Toolpath};
 /// Colour for travel moves: thin, red, unmistakably not a cut.
 pub const TRAVEL_COLOR: [f32; 4] = [0.69, 0.05, 0.05, 0.55];
 
+/// Colour of moves made at cutting speed with the laser off: the run-up at each
+/// end of a scan line, and the blank stretches between burns.
+///
+/// Fainter than a rapid, because there is one at both ends of every line and at
+/// full strength they would bury the engraving they surround.
+pub const LEAD_COLOR: [f32; 4] = [0.69, 0.05, 0.05, 0.20];
+
 /// Colour for the simulated head position marker.
 pub const HEAD_COLOR: [f32; 4] = [1.0, 1.0, 1.0, 0.9];
 
@@ -275,6 +282,9 @@ pub fn build_toolpath(
     // the leading travel is then not drawn at all rather than invented.
     let mut head = start;
     let mut color = [0.9, 0.9, 0.9, 1.0];
+    // Held back until every travel is down, so burns are always on top. In job
+    // order, the run-ups to each letter's scan lines would bury the lettering.
+    let mut burns: Vec<(Point, Point, [f32; 4])> = Vec::new();
 
     for op in toolpath.ops.iter().take(limit) {
         match op {
@@ -292,8 +302,14 @@ pub fn build_toolpath(
                 head = Some(*to);
             }
             Op::Cut { to, .. } => {
+                // Not every cut move burns. Drawn alike, the gap between two
+                // engraved shapes looks burned straight across.
                 if let Some(from) = head {
-                    batch.line(from, *to, color);
+                    if op.is_burning() {
+                        burns.push((from, *to, color));
+                    } else if show_travels {
+                        batch.line(from, *to, LEAD_COLOR);
+                    }
                 }
                 head = Some(*to);
             }
@@ -301,12 +317,16 @@ pub fn build_toolpath(
                 // Arcs are flattened upstream today; drawn as a chord if one
                 // ever reaches here so nothing silently disappears.
                 if let Some(from) = head {
-                    batch.line(from, *to, color);
+                    burns.push((from, *to, color));
                 }
                 head = Some(*to);
             }
             Op::SetLaser { .. } | Op::Dwell { .. } | Op::ZMove { .. } | Op::AirAssist { .. } => {}
         }
+    }
+
+    for (from, to, color) in burns {
+        batch.line(from, to, color);
     }
 
     (limit > 0).then_some(head).flatten()
@@ -449,6 +469,65 @@ mod tests {
         let mut batch = LineBatch::new();
         build_document(&mut batch, &doc_with_square(), 4.0, &CanvasTheme::dark());
         assert_eq!(batch.len(), 8, "4 sides of a square");
+    }
+
+    #[test]
+    fn moves_with_the_laser_off_are_not_drawn_as_burns() {
+        // Two engraved squares on one scan line, run up to, crossed between and
+        // run out of at zero power.
+        let at = |x: f64| Point::new(x, 5.0);
+        let cut = |x: f64, power: f64| Op::Cut {
+            to: at(x),
+            feed: 1000.0,
+            power,
+        };
+        let mut toolpath = Toolpath::new();
+        for op in [
+            Op::LayerMark {
+                layer: 0,
+                name: String::new(),
+            },
+            Op::Rapid { to: at(8.0) },
+            cut(10.0, 0.0),
+            cut(20.0, 0.5),
+            cut(30.0, 0.0),
+            cut(40.0, 0.5),
+            cut(42.0, 0.0),
+        ] {
+            toolpath.push(op);
+        }
+
+        let draw = |travels: bool| {
+            let mut batch = LineBatch::new();
+            let head = build_toolpath(
+                &mut batch,
+                &toolpath,
+                &Document::new(),
+                None,
+                travels,
+                &CanvasTheme::dark(),
+                None,
+            );
+            assert_eq!(head, Some(at(42.0)), "head position must not depend on it");
+            batch
+        };
+
+        let burns: Vec<f32> = draw(false).vertices.iter().map(|v| v.position[0]).collect();
+        assert_eq!(burns, [10.0, 20.0, 30.0, 40.0], "only the squares burn");
+
+        let with_travels = draw(true);
+        let leads = with_travels
+            .vertices
+            .iter()
+            .filter(|v| v.color == LEAD_COLOR)
+            .count();
+        assert_eq!(leads, 3 * 2, "run-up, gap and run-out");
+        assert!(
+            with_travels.vertices[..leads]
+                .iter()
+                .all(|v| v.color == LEAD_COLOR),
+            "burns must be drawn over travel"
+        );
     }
 
     #[test]
