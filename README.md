@@ -7,10 +7,12 @@ GRBL-family firmware: classic GRBL 1.1, grblHAL, and FluidNC. One application fo
 whole job — design the artwork, assign per-layer cut settings, generate optimized
 toolpaths, and stream them to the machine with live feedback.
 
-> **Status: the vertical slice is complete.** Import an SVG, assign cut settings per layer,
-> generate and preview the toolpath, then stream it to a GRBL controller with live progress
-> and a working stop. Line mode only — fills, raster engraving and the design tools are
-> still ahead.
+![Artwork on the bed, with each layer's cut settings beside it](docs/images/design.png)
+
+> **Status: usable from artwork to burn on GRBL 1.1.** Import or draw the artwork, set how
+> each layer burns — cut lines, fill, or engrave a picture — preview the toolpath, frame it on
+> the material, then run it with live progress and a working stop. Still ahead: DXF import,
+> offset fill, kerf and tabs, node editing, and grblHAL/FluidNC-specific support.
 >
 > No laser required to try it: **Simulator** in the Control panel attaches a built-in GRBL 1.1
 > emulator that runs the whole workflow.
@@ -18,6 +20,38 @@ toolpaths, and stream them to the machine with live feedback.
 Runs on Linux, Windows and macOS from one codebase. Linux ships as an
 [AppImage](#installing-on-linux); the two things worth reading before plugging a
 machine in are the [serial group](#talking-to-the-laser) and the desktop portal.
+
+## A look around
+
+**Preview before burning.** The canvas shows the generated toolpath, not the drawing: cuts in
+their layer colour, travel moves in red, with the time and distance it will take. The machine's
+state and a Stop button stay in the top corner whichever panel is open.
+
+![The generated toolpath, ready to run on the simulator](docs/images/job-preview.png)
+
+**Trace a picture into something to cut.** The proposed outlines are drawn over the image as
+the settings change.
+
+![Tracing a bitmap into outlines](docs/images/trace.png)
+
+**Find the right settings for a material.** A test card burns a grid of squares, speed one way
+and power the other, with the values engraved beside it.
+
+![Setting up a material test card](docs/images/material-test.png)
+
+### What it does
+
+- **Design** — import SVG and bitmaps; draw rectangles, ellipses, polygons and text; move,
+  scale, rotate, snap, align and group, with undo. Projects save as `.hburn`.
+- **Cut settings** — per layer: line, fill, fill and line, or image engraving with a choice of
+  dithering. Save a layer's settings as a material and reuse them.
+- **Positioning** — start from machine zero, the head, or an origin set on the material, with
+  any corner, edge or centre of the job landing there. *Frame* traces the outline first, with
+  the laser off unless told otherwise.
+- **Machine** — jogging, homing, a motorised Z with per-layer offsets, and a hold-to-fire test
+  beam for checking focus. Curves are sent as G2/G3 arcs so the head does not hesitate.
+
+The interface follows the desktop's light or dark setting.
 
 ## Installing on Linux
 
@@ -89,7 +123,7 @@ rather than overridden.
 | What | Path |
 |---|---|
 | Material library | `${XDG_CONFIG_HOME:-~/.config}/Hburn/materials.json` |
-| Window layout and app state | `${XDG_DATA_HOME:-~/.local/share}/hburn/app.ron` |
+| Machine settings and window state | `${XDG_DATA_HOME:-~/.local/share}/hburn/app.ron` |
 
 The capitalisation really does differ between the two: eframe lowercases the
 application name when it derives its own state directory, and the material
@@ -193,14 +227,15 @@ hardware.
 | Crate | Responsibility | Status |
 |---|---|---|
 | `hburn-geom` | 2D primitives, flattening, polylines, containment analysis | ✅ |
-| `hburn-doc` | Document model, layers, cut settings | ✅ · undo/redo ahead |
+| `hburn-doc` | Document model, layers, cut settings, undo/redo | ✅ |
 | `hburn-import` | SVG and bitmap import, bitmap tracing | ✅ · DXF ahead |
 | `hburn-raster` | Image adjustment, dithering, scanline generation | ✅ |
-| `hburn-toolpath` | Cut settings + geometry → device-neutral toolpath IR | ✅ · Line mode |
+| `hburn-text` | System fonts, text to outlines | ✅ |
+| `hburn-toolpath` | Cut settings + geometry → device-neutral toolpath IR | ✅ · line, fill, image |
 | `hburn-post` | Toolpath IR → G-code, per dialect | ✅ · GRBL |
 | `hburn-device` | Transports, dialects, character-counting streamer | ✅ · grblHAL/FluidNC ahead |
 | `hburn-render` | wgpu canvas and toolpath preview | ✅ |
-| `hburn-ui` | egui panels, viewport, job control | ✅ · editing tools ahead |
+| `hburn-ui` | egui panels, viewport, editing tools, job control | ✅ · node editing ahead |
 | `hburn-app` | Binary entry point | ✅ |
 
 The whole path from import to G-code is headless and covered by an end-to-end test that
@@ -243,12 +278,12 @@ Fixed on day one, because they are expensive to change later:
 | Milestone | Deliverable |
 |---|---|
 | **M0** ✅ | Workspace, geometry core, GRBL dialect + mock transport, wgpu canvas with bed grid, serial console with jogging |
-| **M1** | Document model, undo/redo, selection, transform handles, shape creation, snapping |
-| **M2** | SVG/DXF/raster import, `.hburn` project save/load |
-| **M3** | Cut settings, Line mode, toolpath IR, GRBL post, streaming, preview — **first usable release** |
-| **M4** | Fill / offset fill modes, image dithering, raster engraving, grblHAL + FluidNC |
-| **M5** | Cut optimization, kerf, tabs, test generators, macros, job estimation |
-| **M6** | Node editing, booleans, text, arrays, align — bitmap trace landed early |
+| **M1** ✅ | Document model, undo/redo, selection, transform handles, shape creation, snapping |
+| **M2** | SVG/DXF/raster import, `.hburn` project save/load — all but DXF done |
+| **M3** ✅ | Cut settings, Line mode, toolpath IR, GRBL post, streaming, preview — **first usable release** |
+| **M4** | Fill / offset fill modes, image dithering, raster engraving, grblHAL + FluidNC — fill, dithering and engraving done |
+| **M5** | Cut optimization, kerf, tabs, test generators, macros, job estimation — material test landed early |
+| **M6** | Node editing, booleans, text, arrays, align — text, align and bitmap trace landed early |
 | **M7** | Art library, variable text, barcodes, rotary, print-and-cut, camera |
 
 ## Safety
